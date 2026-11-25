@@ -189,6 +189,21 @@ main { overflow-y: auto; scroll-behavior: smooth; }
 .step .why { display: block; color: var(--kaki-ink); font-size: .86rem; }
 .step .ms { font: .78rem/1.9 var(--data-font); color: var(--ink-faint); }
 
+/* Run log: the run's JSONL file, one row per line, under the step trail */
+.runlog .file { margin: 0; padding: 0 18px 10px; font-size: .86rem; color: var(--ink-soft); }
+.runlog .file code { font: .8rem var(--data-font); color: var(--ink); }
+.runlog .file a { color: var(--sora-ink); text-underline-offset: 3px; }
+.runlog ol { list-style: none; margin: 0; padding: 0 18px 14px; display: grid; }
+.line { display: grid; grid-template-columns: 26px 96px 88px minmax(0, 1fr); gap: 10px; align-items: start; padding: 7px 0; border-top: 1px solid rgb(220 202 176 / .7); }
+.line .no, .line time { font: .78rem/1.7 var(--data-font); color: var(--ink-faint); }
+.line .ev { font: 700 .8rem/1.6 var(--read-font); color: var(--ink-soft); }
+.line .ev.ok { color: var(--matcha-ink); }
+.line .ev.fail { color: var(--kaki-ink); }
+.line pre {
+  margin: 0; max-height: 9.6em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  font: .78rem/1.6 var(--data-font); color: var(--ink-soft);
+}
+
 /* Composer */
 .composer { background: rgb(255 255 255 / .6); border-top: 1px solid var(--hinoki); padding: 14px 16px calc(14px + env(safe-area-inset-bottom)); }
 .composer form { max-width: 820px; margin: 0 auto; display: flex; gap: 10px; align-items: flex-end; }
@@ -222,6 +237,8 @@ main { overflow-y: auto; scroll-behavior: smooth; }
   .events li { grid-template-columns: 1fr; gap: 0; }
   .step { grid-template-columns: 16px 32px 1fr; }
   .step .ms { grid-column: 3; }
+  .line { grid-template-columns: 22px auto 1fr; }
+  .line pre { grid-column: 2 / -1; }
   .send span { display: none; }
   .send { padding: 0 16px; }
   .hint { display: none; }
@@ -468,6 +485,28 @@ function trail(run) {
     : el("span", {}, el("b", { text: "Stopped" }), " before any step finished"));
   return el("details", { class: "trail" }, summary, el("ol", {}, items));
 }
+// The run's log file as it was written: one row per JSONL line. ts, run_id and model are on every
+// line, so the head says them once and each row shows the time, the event and the rest of the line.
+function runLog(run) {
+  const first = run.events[0] || {};
+  const rows = run.events.map((e, i) => {
+    const { ts, run_id, model, event, ...rest } = e;
+    const failed = event === "error" || (event === "tool_result" && !e.ok);
+    const done = event === "final" || (event === "tool_result" && e.ok);
+    return el("li", { class: "line" },
+      el("span", { class: "no", text: String(i + 1) }),
+      el("time", { datetime: ts, title: ts, text: (ts || "").slice(11, 23) }),
+      el("span", { class: `ev${failed ? " fail" : done ? " ok" : ""}`, text: event }),
+      el("pre", { text: JSON.stringify(rest) }));
+  });
+  const summary = el("summary", {}, el("span", {}, el("b", { text: "Run log" }),
+    ` · ${run.events.length} line${run.events.length === 1 ? "" : "s"}${run.log_file ? ` · ${run.log_file}` : ""}`));
+  const head = el("p", { class: "file" }, "Every line also carries run_id ", el("code", { text: (first.run_id || "").slice(0, 8) }),
+    " and model ", el("code", { text: first.model || "—" }), ". Times are UTC. ",
+    run.log_file ? el("a", { href: "/" + run.log_file, target: "_blank", rel: "noopener" }, "Open the raw file") : null);
+  return el("details", { class: "trail runlog" }, summary, head, el("ol", {}, rows));
+}
+
 function step(n, fail, what, ms, end = false) {
   return el("li", { class: `step${fail ? " fail" : ""}${end && !fail ? " end" : ""}` },
     el("span", { class: "cell", "aria-label": fail ? "failed" : "ok", role: "img" }),
@@ -532,6 +571,7 @@ function fill(reply, run) {
     const data = cards(run.events);
     if (data) screen.append(data);
     if (run.events.length > 1) screen.append(trail(run));
+    if (run.events.length) screen.append(runLog(run));
     const task = run.events.find(e => e.event === "user_task");
     if (task) showConfig({ model: task.model, max_steps: task.max_steps });
   }

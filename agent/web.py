@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -58,7 +59,7 @@ def ask(question):
     with RUN_LOCK, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         code = main(["agent", question], log)
     return {"exit_code": code, "answer": out.getvalue().strip(), "error": err.getvalue().strip(),
-            "events": log.records}
+            "events": log.records, "log_file": log.path.relative_to(REPO_DIR).as_posix()}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -72,6 +73,9 @@ class Handler(BaseHTTPRequestHandler):
                                     "token_limit": int(limit) if (limit := os.environ.get("TOKEN_LIMIT", "")).isdecimal() else 8000})
         if self.path == "/api/usage":
             return self.reply(200, {"tokens": tokens_last_minute(), "window_s": WINDOW})
+        name = re.fullmatch(r"/logs/(\d{8}T\d{6}Z-[0-9a-f]{8}\.jsonl)", self.path)  # a run log, nothing else
+        if name and (file := REPO_DIR / "logs" / name[1]).is_file():
+            return self.reply(200, file.read_bytes(), "text/plain; charset=utf-8")
         if self.path in STATIC:  # exact names only, so no path tricks
             file, content_type = STATIC[self.path]
             return self.reply(200, file.read_bytes(), content_type)

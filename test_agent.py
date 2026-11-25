@@ -245,6 +245,7 @@ class WebPanelTest(unittest.TestCase):
             logged = [json.loads(line) for line in logfile.read_text(encoding="utf-8").splitlines()]
         self.assertEqual((run["exit_code"], run["answer"], run["error"]), (0, "Standup at 09:00.", ""))
         self.assertEqual(run["events"], logged)
+        self.assertEqual(run["log_file"], f"logs/{logfile.name}")  # the page links to this file
         self.assertEqual([e["event"] for e in run["events"]], ["user_task", "tool_call", "tool_result", "final"])
 
     def test_tokens_last_minute_counts_each_step_once(self):
