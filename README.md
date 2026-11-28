@@ -2,7 +2,7 @@
 
 Exercises for *Human AI Interaction*, winter term 2026/27, Ulm University.
 
-## The agent (Exercises 1, 3 and 4)
+## The agent (Exercises 1, 3, 4 and 5)
 
 `agent/` answers questions about the mock calendar, weather and train connections. Model and tools
 take turns: each step is one model call, in which the model either asks for tools or answers. An
@@ -52,24 +52,58 @@ Optional: `MAX_STEPS` (default 10) is the most model calls one run may make.
 
 ### Run
 
+Every run needs `CONDITION` set to `preview` or `direct` (see Exercise 5 below); without it the
+agent stops with exit code 2. Put it in `.env` or in front of the command:
+
 ```bash
-python -m agent "What is on 29 Oct 2026 and on 30 Oct 2026?"
-python -m agent "Was steht am 29.10.2026 im Kalender?"
-python -m agent "How do I get to Munich on 29 Oct 2026, and do I need an umbrella?"
-MAX_STEPS=1 python -m agent "What is on 29 Oct 2026 and on 30 Oct 2026?"   # hits the step limit
+CONDITION=direct python -m agent "What is on 29 Oct 2026 and on 30 Oct 2026?"
+CONDITION=direct python -m agent "Was steht am 29.10.2026 im Kalender?"
+CONDITION=direct python -m agent "How do I get to Munich on 29 Oct 2026, and do I need an umbrella?"
+CONDITION=direct MAX_STEPS=1 python -m agent "What is on 29 Oct 2026 and on 30 Oct 2026?"   # hits the step limit
 ```
 
 | Exit code | Meaning |
 |---|---|
 | 0 | the answer is on stdout |
 | 1 | error on stderr: step limit reached, or the model endpoint failed |
-| 2 | missing question or configuration |
+| 2 | missing question, configuration or `CONDITION` |
 | 130 | interrupted with Ctrl-C |
+
+### Exercise 5: plan preview and direct execution
+
+The tool `create_appointment` writes one JSON line per appointment to `var/calendar.jsonl` (fields
+`id`, `date`, `start`, `end`, `all_day`, `title`, `location`, as in the mock data). `var/` is not
+committed. Calendar lookups still read only the mock data.
+
+`IRREVERSIBLE` in `agent/__main__.py` is the one place that says which tools cannot be undone; only
+those go through approval. The system prompt, the tools and the model are the same in both
+conditions, and the model is never told which condition it runs in.
+
+```bash
+CONDITION=preview python -m agent "Block one hour of buffer for me on 29 Oct 2026 at 17:00."
+CONDITION=direct  python -m agent "Block one hour of buffer for me on 29 Oct 2026 at 17:00."
+```
+
+- `preview`: before each step's tools run, the plan goes to stderr. Each irreversible action is
+  then asked about on its own: `Create appointment on 2026-10-29 17:00–18:00 "Buffer"? [y/N]`.
+  Only `y` / `yes` (or `j` / `ja`) approves; `n`, an empty line or no input at all is a denial. The
+  model gets the denial as the tool result and keeps planning; the run ends normally.
+  `AUTO_APPROVE=1` approves without asking.
+- `direct`: the action runs at once, and a report goes to stderr afterwards
+  (`Done: created appointment … in var/calendar.jsonl`).
+
+Plan, question and report go to stderr; the answer stays on stdout.
+
+**Amershi guidelines our approval dialog violates.** It violates G9 (support efficient correction):
+the dialog only offers yes or no, so a wrong time or title cannot be fixed in place but must be
+denied and asked for again. It also violates G11 (make clear why the system did what it did): it
+shows what will be created, but not why the agent decided on this appointment or how it read the
+request.
 
 ### Chat panel (optional)
 
 ```bash
-python -m agent.web          # then open http://127.0.0.1:8000 (another port: python -m agent.web 8080)
+CONDITION=direct python -m agent.web   # then open http://127.0.0.1:8000 (another port: python -m agent.web 8080)
 ```
 
 A local web page for chatting with the same agent. `agent/web.py` (standard library only) serves
@@ -84,14 +118,15 @@ like a CLI run. The page shows:
 - a token bar in the header: tokens the model used in the last 60 seconds (from `logs/`, so CLI runs
   count too) against the free tier's 8,000 per minute. Set `TOKEN_LIMIT` for another plan.
 
-The server listens on 127.0.0.1 only, so the API key never leaves your machine. It runs one
+In `preview` the panel cannot ask, so an irreversible action counts as denied unless the server
+was started with `AUTO_APPROVE=1`. The server listens on 127.0.0.1 only, so the API key never leaves your machine. It runs one
 question at a time. Fonts are self-hosted in `agent/fonts/` (SIL Open Font License); GSAP, marked
 and DOMPurify load from a CDN.
 
 ### Logs
 
 Each run writes its own JSONL file to `logs/<UTC timestamp>-<run id>.jsonl` (not committed).
-Every line has `ts`, `run_id`, `event` and `model`.
+Every line has `ts`, `run_id`, `event`, `model` and `condition`.
 
 | Event | When | Other fields |
 |---|---|---|
@@ -99,6 +134,8 @@ Every line has `ts`, `run_id`, `event` and `model`.
 | `tool_call` | the model asked for a tool | `step`, `tool`, `args`, `ok`, `duration_ms` and `usage` of the model call |
 | `tool_result` | the tool finished | `step`, `tool`, `args`, `ok`, `duration_ms` of the tool, `url`, `status`, `result` |
 | `final` | the model answered | `step`, `ok: true`, `duration_ms`, `usage`, `answer`, `exit_code: 0` |
+| `approval_request` | preview: an irreversible action is about to be asked about | `step`, `tool`, `args` |
+| `approval_granted` / `approval_denied` | preview: the answer | `step`, `tool`, `args`, `by` (`user` or `auto`) |
 | `error` | a step or the run failed | `ok: false`, `message`, usually `type`; `step` and `duration_ms` for a failed step; `exit_code` only if it ended the run |
 
 The last line says how the run ended: `final`, or an `error` with `exit_code` (`type` is `StepLimit`

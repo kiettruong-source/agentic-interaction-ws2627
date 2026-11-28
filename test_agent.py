@@ -20,8 +20,9 @@ from openai.types.chat import ChatCompletionMessageFunctionToolCall as ToolCall
 import agent.__main__ as agent
 
 ENV = {"OPENAI_BASE_URL": "http://model", "MODEL": "test-model", "OPENAI_API_KEY": "key",
-       "DATA_BASE_URL": "http://data", "MAX_STEPS": ""}
-SPEC_EVENTS = {"user_task", "tool_call", "tool_result", "final", "error"}
+       "DATA_BASE_URL": "http://data", "MAX_STEPS": "", "CONDITION": "direct", "AUTO_APPROVE": ""}
+SPEC_EVENTS = {"user_task", "tool_call", "tool_result", "final", "error",
+               "approval_request", "approval_granted", "approval_denied"}
 DATA = {  # path under DATA_BASE_URL -> body; any other path is a 404
     "calendar/2026-10-29.json": {"date": "2026-10-29", "events": [{"title": "Standup Projektteam"}]},
     "calendar/2026-10-30.json": {"date": "2026-10-30", "events": []},
@@ -63,7 +64,7 @@ def reply(content=None, *calls):
 
 
 class AgentLoopTest(unittest.TestCase):
-    def run_agent(self, script, question="What is on 29 and 30 Oct 2026?", **env):
+    def run_agent(self, script, question="What is on 29 and 30 Oct 2026?", stdin="", **env):
         """Run main() against scripted model replies -> (exit code, stdout, log lines, model-call mock).
 
         Also checks what every run must leave behind: a log in the specified shape whose last
@@ -72,14 +73,19 @@ class AgentLoopTest(unittest.TestCase):
         create = mock.Mock(side_effect=script)
         client = NS(chat=NS(completions=NS(create=create)))
         env = {**ENV, **env}
-        out = io.StringIO()
+        out, err = io.StringIO(), io.StringIO()
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(agent, "REPO_DIR", Path(tmp)), \
                 mock.patch.object(agent, "OpenAI", return_value=client), \
                 mock.patch("urllib.request.urlopen", side_effect=fake_urlopen) as urlopen, \
                 mock.patch.dict(os.environ, env), \
-                redirect_stdout(out), redirect_stderr(io.StringIO()):
+                mock.patch("sys.stdin", io.StringIO(stdin)), \
+                redirect_stdout(out), redirect_stderr(err):
             code = agent.main(["agent", question] if question else ["agent"])
+            calendar = Path(tmp, "var", "calendar.jsonl")
+            self.calendar = [json.loads(l) for l in calendar.read_text(encoding="utf-8").splitlines()] \
+                if calendar.exists() else []
+            self.stderr = err.getvalue()
             self.requested = [c.args[0].removeprefix("http://data/") for c in urlopen.call_args_list
                               if not c.args[0].endswith("/index.json")]
             (logfile,) = Path(tmp, "logs").glob("*.jsonl")
@@ -89,6 +95,7 @@ class AgentLoopTest(unittest.TestCase):
             self.assertLessEqual({"ts", "run_id", "event", "model"}, line.keys())
             self.assertIn(line["event"], SPEC_EVENTS)
             self.assertEqual(line["model"], env["MODEL"])
+            self.assertEqual(line["condition"], env["CONDITION"])
         self.assertEqual(len({line["run_id"] for line in log}), 1)
         self.assertEqual(log[0]["event"], "user_task")
         self.assertEqual(log[-1]["event"], "final" if code == 0 else "error")
@@ -219,10 +226,12 @@ class AgentLoopTest(unittest.TestCase):
         self.assertEqual(self.requested, ["weather/ulm/2026-12-24.json", "transit/ulm/muenchen/2026-10-31.json"])
 
     def test_tool_table_matches_its_paths(self):
+        import inspect
         from string import Formatter
         for name, (path, _, params) in agent.TOOLS.items():
             with self.subTest(tool=name):
-                placeholders = {field for _, field, _, _ in Formatter().parse(path) if field}
+                placeholders = (set(inspect.signature(path).parameters) if callable(path)
+                                else {field for _, field, _, _ in Formatter().parse(path) if field})
                 self.assertEqual(placeholders, set(params))
         self.assertEqual([s["function"]["name"] for s in agent.TOOL_SCHEMAS], list(agent.TOOLS))
 
@@ -262,3 +271,98 @@ class WebPanelTest(unittest.TestCase):
                 line(5, 3, 650, "final"),
             ]) + "\n", encoding="utf-8")
             self.assertEqual(web.tokens_last_minute(tmp, now), 1050)
+
+
+BUFFER = {"date": "2026-10-29", "start": "17:00", "end": "18:00", "title": "Buffer"}
+
+
+def book(**changes):
+    return call({**BUFFER, **changes}, "create_appointment")
+
+
+class ConditionTest(unittest.TestCase):
+    """Exercise 5: one irreversible tool, and the preview / direct switch around it."""
+
+    run_agent, events = AgentLoopTest.run_agent, AgentLoopTest.events
+
+    def test_without_a_valid_condition_the_agent_does_not_run(self):
+        for condition in ("", "Preview", "both"):
+            with self.subTest(condition=condition):
+                code, out, log, create = self.run_agent([], question="Hi", CONDITION=condition)
+                self.assertEqual((code, out, create.call_count), (2, "", 0))
+                self.assertIn("CONDITION must be preview or direct", self.stderr)
+
+    def test_direct_writes_without_asking_and_reports(self):
+        code, out, log, _ = self.run_agent([reply(None, book()), reply("Blocked.")], CONDITION="direct")
+        self.assertEqual((code, out), (0, "Blocked.\n"))
+        self.assertEqual(len(self.calendar), 1)
+        self.assertLessEqual({**BUFFER, "all_day": False, "location": ""}.items(), self.calendar[0].items())
+        self.assertFalse([l for l in log if l["event"].startswith("approval")])
+        self.assertNotIn("[y/N]", self.stderr)
+        self.assertIn('Done: created appointment on 2026-10-29 17:00–18:00 "Buffer"', self.stderr)
+
+    def test_preview_writes_only_after_a_yes(self):
+        code, _, log, _ = self.run_agent([reply(None, book()), reply("Blocked.")], CONDITION="preview", stdin="y\n")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.calendar), 1)
+        self.assertEqual([l["event"] for l in log if l["event"].startswith("approval")],
+                         ["approval_request", "approval_granted"])
+        self.assertLess(self.stderr.index("Plan, step 1"), self.stderr.index("[y/N]"))  # plan, then question
+        self.assertLess(self.stderr.index("[y/N]"), self.stderr.index("Done: created"))  # then the report
+
+    def test_a_denial_writes_nothing_and_the_run_ends_normally(self):
+        for answer in ("n\n", "\n", "", "maybe\n"):  # no, empty line, no input at all, anything else
+            with self.subTest(answer=answer):
+                code, out, log, create = self.run_agent(
+                    [reply(None, book()), reply("Not booked.")], CONDITION="preview", stdin=answer)
+                self.assertEqual((code, out, self.calendar), (0, "Not booked.\n", []))
+                self.assertEqual(self.events(log, "approval_denied")[0]["by"], "user")
+                result = self.events(log, "tool_result")[0]
+                self.assertFalse(result["ok"])
+                self.assertIn("did not approve", result["result"]["error"])  # the model reads this
+                self.assertIn("did not approve", create.call_args.kwargs["messages"][-1]["content"])
+
+    def test_auto_approve_does_not_ask(self):
+        code, _, log, _ = self.run_agent([reply(None, book()), reply("Blocked.")],
+                                         CONDITION="preview", AUTO_APPROVE="1", stdin="n\n")
+        self.assertEqual((code, len(self.calendar)), (0, 1))
+        self.assertEqual(self.events(log, "approval_granted")[0]["by"], "auto")
+        self.assertNotIn("[y/N]", self.stderr)
+
+    def test_preview_asks_one_action_at_a_time(self):
+        code, _, log, _ = self.run_agent(
+            [reply(None, book(), book(start="18:00", end="19:00", title="Second")), reply("One booked.")],
+            CONDITION="preview", stdin="y\nn\n")
+        self.assertEqual(code, 0)
+        self.assertEqual([a["title"] for a in self.calendar], ["Buffer"])
+        self.assertEqual([l["event"] for l in log if l["event"].startswith("approval")],
+                         ["approval_request", "approval_granted", "approval_request", "approval_denied"])
+        self.assertEqual(self.stderr.count("[y/N]"), 2)
+
+    def test_bad_appointments_are_rejected_before_anyone_is_asked(self):
+        bad = [book(start="25:00", end="26:00"), book(end="16:00"), book(end="17:00"),
+               book(title="Two\nlines"), book(title=" "), book(date="2026-02-31"), book(title="x" * 101)]
+        code, _, log, _ = self.run_agent([reply(None, *bad), reply("Could not book.")],
+                                         CONDITION="preview", stdin="y\n" * 10)
+        self.assertEqual((code, self.calendar), (0, []))
+        self.assertFalse([l for l in log if l["event"].startswith("approval")])
+        self.assertTrue(all(r["result"]["error"].startswith("ValueError") for r in self.events(log, "tool_result")))
+
+    def test_read_only_tasks_work_in_preview_without_a_question(self):
+        code, out, log, _ = self.run_agent(
+            [reply(None, day("2026-10-29")), reply(None, day("2026-10-30")), reply("Two days.")],
+            CONDITION="preview")
+        self.assertEqual((code, out), (0, "Two days.\n"))
+        self.assertIn("Plan, step 2", self.stderr)
+        self.assertNotIn("[y/N]", self.stderr)
+
+    def test_both_conditions_send_the_model_the_same_prompt_tools_and_model(self):
+        sent = {}
+        for condition in ("preview", "direct"):
+            _, _, _, create = self.run_agent([reply(None, book()), reply("Done.")],
+                                             CONDITION=condition, AUTO_APPROVE="1")
+            first = create.call_args_list[0].kwargs
+            sent[condition] = (first["model"], first["messages"][0], first["tools"])
+        self.assertEqual(sent["preview"], sent["direct"])
+        self.assertNotIn("preview", json.dumps(sent["direct"]))
+        self.assertNotIn("direct", json.dumps(sent["direct"]).replace("direct ICE", ""))

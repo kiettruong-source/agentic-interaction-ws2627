@@ -1,8 +1,10 @@
 """Personal agent: model and tools take turns until the model answers or the step limit is reached.
 
-Tools read the user's calendar, weather, train connections and context from DATA_BASE_URL.
+Tools read the user's calendar, weather, train connections and context from DATA_BASE_URL, and
+create_appointment writes to var/calendar.jsonl. CONDITION=preview shows the plan and asks before
+every irreversible action; CONDITION=direct executes and reports afterwards.
 
-Usage: python -m agent "How do I get to Munich on 29 Oct 2026, and do I need an umbrella?"
+Usage: CONDITION=preview python -m agent "Block one hour of buffer for me on 29 Oct 2026 at 17:00."
 """
 
 import functools
@@ -28,8 +30,24 @@ DATE = {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$",
 CITY = {"type": "string", "pattern": r"^[a-z]+$",
         "description": "City id: the German city name in lowercase ASCII with ü as ue. "
                        "Munich/München is muenchen, Ulm is ulm."}
+TIME = {"type": "string", "pattern": r"^\d{2}:\d{2}$", "description": "Time of day as HH:MM, e.g. 17:00."}
+TITLE = {"type": "string", "pattern": r"^\S[^\r\n]{0,99}$",
+         "description": "Short title of the appointment, one line, at most 100 characters."}
 
-TOOLS = {  # name: (path under DATA_BASE_URL, description for the model, parameters)
+CALENDAR_FILE = Path("var") / "calendar.jsonl"  # under the repository folder; never committed
+
+
+def create_appointment(date, start, end, title):
+    """Append one appointment to var/calendar.jsonl, with the same fields as the mock calendar."""
+    appointment = {"id": f"local-{uuid.uuid4().hex[:8]}", "date": date, "start": start, "end": end,
+                   "all_day": False, "title": title, "location": ""}
+    path = REPO_DIR / CALENDAR_FILE
+    path.parent.mkdir(exist_ok=True)
+    with open(path, "a", encoding="utf-8") as file:
+        file.write(json.dumps(appointment, ensure_ascii=False) + "\n")
+    return {"created": appointment, "file": CALENDAR_FILE.as_posix()}
+
+TOOLS = {  # name: (path under DATA_BASE_URL, or a local function, description for the model, parameters)
     "get_calendar_day": (
         "calendar/{date}.json",
         "Appointments of one day in the user's calendar (start, end, title, location). "
@@ -50,7 +68,16 @@ TOOLS = {  # name: (path under DATA_BASE_URL, description for the model, paramet
         "The user's current date and time, home city, quiet hours and hints. Use it when the "
         "start city or today's date is not given.",
         {}),
+    "create_appointment": (
+        create_appointment,
+        "Create one appointment in the user's calendar. Calendar lookups do not show appointments "
+        "created here.",
+        {"date": DATE, "start": TIME, "end": TIME, "title": TITLE}),
 }
+
+# The one place that decides which tools cannot be undone. Only these go through approval.
+IRREVERSIBLE = {"create_appointment"}
+CONDITIONS = ("preview", "direct")
 
 TOOL_SCHEMAS = [
     {"type": "function", "function": {
@@ -69,6 +96,7 @@ SYSTEM_PROMPT = (
     "If a tool call fails, fix the call and retry if that can help; if there is no data, say plainly "
     "that it is unknown. "
     "To decide about an umbrella, use the rain probability. "
+    "If the user does not approve an action, do not try it again; tell the user. "
     "Answer briefly and in the language of the question: an English question gets an English answer "
     "even when the data is German."
 )
@@ -79,13 +107,15 @@ CONFIG_KEYS = ("OPENAI_BASE_URL", "MODEL", "OPENAI_API_KEY", "DATA_BASE_URL")
 class RunLog:
     """One JSONL file per run; each line is written at once so crashed runs keep their log.
 
-    Events: user_task, tool_call, tool_result, final, error. The last line of a run is `final`
-    or an `error` carrying `exit_code`.
+    Events: user_task, tool_call, tool_result, final, error, and in preview approval_request,
+    approval_granted, approval_denied. The last line of a run is `final` or an `error` carrying
+    `exit_code`. Every line carries the model and the condition.
     """
 
-    def __init__(self, model):
+    def __init__(self, model, condition=""):
         self.run_id = uuid.uuid4().hex
         self.model = model
+        self.condition = condition
         logs = REPO_DIR / "logs"
         logs.mkdir(exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -94,7 +124,8 @@ class RunLog:
 
     def __call__(self, event, **fields):
         ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-        record = {"ts": ts, "run_id": self.run_id, "event": event, "model": self.model, **fields}
+        record = {"ts": ts, "run_id": self.run_id, "event": event, "model": self.model,
+                  "condition": self.condition, **fields}
         line = json.dumps(record, ensure_ascii=False, default=str)
         with open(self.path, "a", encoding="utf-8") as file:
             file.write(line + "\n")
@@ -112,10 +143,33 @@ def known_cities(base_url):
         return json.load(response)["cities"]
 
 
-def fetch(base_url, tool, args):
-    """Run one tool: check its arguments, then GET its file. Returns (url, status, data).
+def describe(tool, args):
+    """One line a person can read, for the plan, the question and the report."""
+    if tool == "create_appointment" and isinstance(args, dict):
+        return f'appointment on {args.get("date")} {args.get("start")}–{args.get("end")} "{args.get("title")}"'
+    return f"{tool} {json.dumps(args, ensure_ascii=False)}"
 
-    A tool reports any failure by raising; the loop turns that into a result the model reads.
+
+def ask_approval(log, step, tool, args):
+    """Ask on stderr, read one line from stdin. Only yes counts; no, nothing or EOF is a denial."""
+    log("approval_request", step=step, tool=tool, args=args)
+    if os.environ.get("AUTO_APPROVE") == "1":
+        granted, by = True, "auto"
+    else:
+        print(f"Create {describe(tool, args)}? [y/N] ", end="", file=sys.stderr, flush=True)
+        answer = sys.stdin.readline() if sys.stdin else ""
+        if not answer.endswith("\n") or not sys.stdin.isatty():
+            print(file=sys.stderr)  # piped or no input is not echoed: end the question's line
+        granted, by = answer.strip().lower() in ("y", "yes", "j", "ja"), "user"
+    log("approval_granted" if granted else "approval_denied", step=step, tool=tool, args=args, by=by)
+    return granted
+
+
+def fetch(base_url, tool, args, approve=None):
+    """Run one tool: check its arguments, ask if needed, then GET its file or run its function.
+
+    Returns (url, status, data). A tool reports any failure, a denial included, by raising; the
+    loop turns that into a result the model reads.
     """
     if tool not in TOOLS:
         raise ValueError(f"unknown tool {tool}; tools are {', '.join(TOOLS)}")
@@ -132,6 +186,15 @@ def fetch(base_url, tool, args):
             known = ", ".join(f"{id} ({city})" for id, city in cities.items())
             raise ValueError(f"{name}={value!r} is not a city in the data. Known city ids: {known}. "
                              "If the user's city is not among them, there is no data for it.")
+        if params[name] is TIME:
+            datetime.strptime(value, "%H:%M")  # rejects times that do not exist, e.g. 25:00
+    if "start" in args and args["end"] <= args["start"]:
+        raise ValueError(f"end={args['end']!r} must be after start={args['start']!r}")
+    # Arguments are valid; only now is an irreversible action put to the user.
+    if approve and tool in IRREVERSIBLE and not approve(tool, args):
+        raise PermissionError("the user did not approve this action; nothing was changed")
+    if callable(path):
+        return None, None, path(**args)
     path = path.format(**args)
     url = f"{base_url}/{path}"
     try:
@@ -155,9 +218,12 @@ def run(log, argv):
     question = " ".join(argv[1:]).strip()
     config = {k: os.environ.get(k, "") for k in CONFIG_KEYS}
     max_steps = os.environ.get("MAX_STEPS") or "10"
+    condition = os.environ.get("CONDITION", "")
     log("user_task", task=question, base_url=config["OPENAI_BASE_URL"],
         data_base_url=config["DATA_BASE_URL"], max_steps=max_steps)
 
+    if condition not in CONDITIONS:  # the study condition must be chosen on purpose
+        return fail(log, 2, f"CONDITION must be preview or direct, got {condition!r}")
     if not question:
         return fail(log, 2, 'usage: python -m agent "<question>"')
     missing = [k for k, v in config.items() if not v]
@@ -197,6 +263,13 @@ def run(log, argv):
 
         messages.append({"role": "assistant", "content": reply.content,
                          "tool_calls": [c.model_dump() for c in tool_calls]})
+        approve = None
+        if condition == "preview":  # show the plan of this step before anything runs
+            print(f"Plan, step {step}:", file=sys.stderr)
+            for call in tool_calls:
+                ask = "  (asks you first)" if call.function.name in IRREVERSIBLE else ""
+                print(f"  - {call.function.name} {call.function.arguments}{ask}", file=sys.stderr)
+            approve = lambda tool, args: ask_approval(log, step, tool, args)  # noqa: E731
         for call in tool_calls:
             tool, args = call.function.name, call.function.arguments
             try:
@@ -206,8 +279,10 @@ def run(log, argv):
             log("tool_call", tool=tool, args=args, ok=True, **info)
             tool_started = time.monotonic()
             try:
-                url, status, result = fetch(data_base_url, tool, args)
+                url, status, result = fetch(data_base_url, tool, args, approve)
                 ok = True
+                if tool in IRREVERSIBLE:  # the report afterwards
+                    print(f"Done: created {describe(tool, args)} in {result['file']}", file=sys.stderr)
             except Exception as e:  # a failed tool call is a result the model reads, not the end of the run
                 ok, url, status, result = False, None, None, {"error": f"{type(e).__name__}: {e}"}
             log("tool_result", step=step, tool=tool, args=args, ok=ok,
@@ -219,7 +294,7 @@ def run(log, argv):
 
 def main(argv, log=None):
     load_dotenv(REPO_DIR / ".env", override=False)  # real environment variables win
-    log = log or RunLog(os.environ.get("MODEL", ""))
+    log = log or RunLog(os.environ.get("MODEL", ""), os.environ.get("CONDITION", ""))
     try:
         return run(log, argv)
     except KeyboardInterrupt:

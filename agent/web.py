@@ -54,10 +54,16 @@ def tokens_last_minute(logs_dir=None, now=None):
 def ask(question):
     """Run the agent once, like `python -m agent "<question>"`, and return what the page shows."""
     load_dotenv(REPO_DIR / ".env", override=False)
-    log = RunLog(os.environ.get("MODEL", ""))
+    log = RunLog(os.environ.get("MODEL", ""), os.environ.get("CONDITION", ""))
     out, err = io.StringIO(), io.StringIO()
     with RUN_LOCK, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        code = main(["agent", question], log)
+        # Nobody can answer an approval question here: in preview it counts as "no" unless
+        # AUTO_APPROVE=1, instead of waiting on the server's terminal.
+        stdin, sys.stdin = sys.stdin, io.StringIO()
+        try:
+            code = main(["agent", question], log)
+        finally:
+            sys.stdin = stdin
     return {"exit_code": code, "answer": out.getvalue().strip(), "error": err.getvalue().strip(),
             "events": log.records, "log_file": log.path.relative_to(REPO_DIR).as_posix()}
 
