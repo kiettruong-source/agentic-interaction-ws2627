@@ -121,7 +121,7 @@ like a CLI run. The page shows:
 In `preview` the panel cannot ask, so an irreversible action counts as denied unless the server
 was started with `AUTO_APPROVE=1`. The server listens on 127.0.0.1 only, so the API key never leaves your machine. It runs one
 question at a time. Fonts are self-hosted in `agent/fonts/` (SIL Open Font License); GSAP, marked
-and DOMPurify load from a CDN.
+and DOMPurify are vendored in `agent/vendor/`, so the page also works offline.
 
 ### Logs
 
@@ -149,3 +149,5 @@ python -m unittest
 
 `test_agent.py` runs the loop against scripted model replies and fake calendar data, so it needs no
 network and no tokens. It covers several steps, the step limit, failed steps, both new tools, missing data, bad arguments, and the log format.
+For Exercise 5 it also covers both conditions, approval (yes, no, no input, `AUTO_APPROVE`), a missing or invalid
+`CONDITION`, and that both conditions send the same prompt, tools and model.
