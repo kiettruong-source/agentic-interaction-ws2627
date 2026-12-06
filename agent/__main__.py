@@ -5,6 +5,7 @@ create_appointment writes to var/calendar.jsonl. CONDITION=preview shows the pla
 every irreversible action; CONDITION=direct executes and reports afterwards.
 
 Usage: CONDITION=preview python -m agent "Block one hour of buffer for me on 29 Oct 2026 at 17:00."
+       CONDITION=direct python -m agent --trigger   (no task: act on a signal in the context, once)
 """
 
 import functools
@@ -102,12 +103,14 @@ SYSTEM_PROMPT = (
 )
 
 CONFIG_KEYS = ("OPENAI_BASE_URL", "MODEL", "OPENAI_API_KEY", "DATA_BASE_URL")
+NOW_FORMAT = "%Y-%m-%dT%H:%M"  # as `now` in context.json; the NOW variable replaces that time
 
 
 class RunLog:
     """One JSONL file per run; each line is written at once so crashed runs keep their log.
 
-    Events: user_task, tool_call, tool_result, final, error, and in preview approval_request,
+    Events: user_task (with `origin`: user or trigger), trigger (what the context said and what code
+    decided), tool_call, tool_result, final, error, and in preview approval_request,
     approval_granted, approval_denied. The last line of a run is `final` or an `error` carrying
     `exit_code`. Every line carries the model and the condition.
     """
@@ -199,7 +202,10 @@ def fetch(base_url, tool, args, approve=None):
     url = f"{base_url}/{path}"
     try:
         with urllib.request.urlopen(url, timeout=10) as response:
-            return url, response.status, json.load(response)
+            data = json.load(response)
+        if tool == "get_context" and os.environ.get("NOW"):
+            data = {**data, "now": os.environ["NOW"]}  # a settable time replaces the context's
+        return url, response.status, data
     except urllib.error.HTTPError as e:
         if e.code == 404:  # missing data, not empty data: an empty day or route has a file with []
             raise LookupError(f"there is no data for {path}: the value is unknown, do not guess it. "
@@ -214,26 +220,67 @@ def fail(log, code, message, **fields):
     return code
 
 
+def in_quiet_hours(now, quiet_hours):
+    """quiet_hours is [start, end] as HH:MM; a span past midnight (22:00 to 07:00) wraps. End is not quiet."""
+    if not quiet_hours:
+        return False
+    start, end = quiet_hours
+    t = datetime.strptime(now, NOW_FORMAT).strftime("%H:%M")
+    return start <= t < end if start < end else t >= start or t < end
+
+
+def trigger_task(context):
+    """Code, not the model, decides whether to act. Returns (task, None) or (None, why not)."""
+    now, quiet, signals = context["now"], context.get("quiet_hours"), context.get("signals") or []
+    if in_quiet_hours(now, quiet):
+        return None, f"Nothing done: {now} is within quiet hours ({quiet[0]}–{quiet[1]})."
+    if not signals:
+        return None, f"Nothing done: no signal in the context at {now}."
+    listed = "\n".join(f"- {json.dumps(s, ensure_ascii=False)}" for s in signals)
+    return (f"Nobody asked you: you were started because the context has these signals. It is now "
+            f"{now} local time, home is {context.get('home')}. All times are local.\n{listed}\n"
+            "Resolve what the signals point to with your tools. Create something only if the data "
+            "shows it works, e.g. a real train connection that fits between the appointments. If "
+            "there is no feasible solution, create nothing and say why."), None
+
+
 def run(log, argv):
-    question = " ".join(argv[1:]).strip()
+    triggered = argv[1:2] == ["--trigger"]
+    question = "" if triggered else " ".join(argv[1:]).strip()
     config = {k: os.environ.get(k, "") for k in CONFIG_KEYS}
     max_steps = os.environ.get("MAX_STEPS") or "10"
     condition = os.environ.get("CONDITION", "")
-    log("user_task", task=question, base_url=config["OPENAI_BASE_URL"],
-        data_base_url=config["DATA_BASE_URL"], max_steps=max_steps)
+    now = os.environ.get("NOW", "")
+    log("user_task", origin="trigger" if triggered else "user", task=question,
+        base_url=config["OPENAI_BASE_URL"], data_base_url=config["DATA_BASE_URL"], max_steps=max_steps)
 
     if condition not in CONDITIONS:  # the study condition must be chosen on purpose
         return fail(log, 2, f"CONDITION must be preview or direct, got {condition!r}")
-    if not question:
-        return fail(log, 2, 'usage: python -m agent "<question>"')
+    if (triggered and len(argv) > 2) or (not triggered and not question):
+        return fail(log, 2, 'usage: python -m agent "<question>"  or  python -m agent --trigger')
     missing = [k for k, v in config.items() if not v]
     if missing:
         return fail(log, 2, f"missing in environment/.env: {', '.join(missing)}")
     if not max_steps.isdecimal() or int(max_steps) < 1:
         return fail(log, 2, f"MAX_STEPS must be a positive integer, got {max_steps!r}")
+    if now:
+        try:
+            datetime.strptime(now, NOW_FORMAT)
+        except ValueError:
+            return fail(log, 2, f"NOW must look like 2026-10-29T23:10, got {now!r}")
+
+    data_base_url = config["DATA_BASE_URL"].rstrip("/")
+    if triggered:  # read the context on every run; NOW is already applied by fetch
+        context = fetch(data_base_url, "get_context", {})[2]
+        question, reason = trigger_task(context)
+        log("trigger", now=context["now"], quiet_hours=context.get("quiet_hours"),
+            signals=context.get("signals") or [], acted=not reason, task=question, reason=reason)
+        if reason:  # the moment is wrong: do nothing, say why
+            print(reason)
+            log("final", ok=True, answer=reason, exit_code=0)
+            return 0
 
     client = OpenAI(base_url=config["OPENAI_BASE_URL"], api_key=config["OPENAI_API_KEY"], timeout=60)
-    data_base_url = config["DATA_BASE_URL"].rstrip("/")
     messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": question}]
 
     for step in range(1, int(max_steps) + 1):  # one step = one model call

@@ -2,7 +2,7 @@
 
 Exercises for *Human AI Interaction*, winter term 2026/27, Ulm University.
 
-## The agent (Exercises 1, 3, 4 and 5)
+## The agent (Exercises 1, 3, 4, 5 and 6)
 
 `agent/` answers questions about the mock calendar, weather and train connections. Model and tools
 take turns: each step is one model call, in which the model either asks for tools or answers. An
@@ -100,6 +100,29 @@ denied and asked for again. It also violates G11 (make clear why the system did 
 shows what will be created, but not why the agent decided on this appointment or how it read the
 request.
 
+### Exercise 6: the context trigger
+
+`python -m agent --trigger` gets no task. It reads `context.json` via `DATA_BASE_URL` once, decides,
+and ends: one run, as a cron entry would start it.
+
+```bash
+CONDITION=direct python -m agent --trigger                       # outside quiet hours: acts on the signal
+NOW=2026-10-29T23:10 CONDITION=direct python -m agent --trigger  # inside quiet hours (22:00–07:00): does nothing
+```
+
+- **The rule is code, not the model** (`trigger_task` in `agent/__main__.py`). Within quiet hours
+  (start included, end not; a span past midnight wraps) or without a signal, the agent prints why
+  on stdout and exits 0 without calling the model.
+- **Otherwise** the signals become the task, with the instruction to create something only if the
+  data shows it works. With the mock data (standup in Ulm until 10:00, workshop in München from
+  11:00) no train fits, so the agent creates nothing and says so.
+- `NOW` (format `2026-10-29T23:10`) replaces `now` from the context, also in what `get_context`
+  returns to the model. A malformed `NOW` exits with code 2.
+- Whether an appointment is asked about or created directly is still decided by `CONDITION`.
+
+To check the case without a signal, serve a local copy of the data (data README, "Ohne Netz") with
+`"signals": []` in `v1/context.json` and run with `DATA_BASE_URL=http://localhost:8000/v1`.
+
 ### Chat panel (optional)
 
 ```bash
@@ -130,7 +153,8 @@ Every line has `ts`, `run_id`, `event`, `model` and `condition`.
 
 | Event | When | Other fields |
 |---|---|---|
-| `user_task` | first line | `task`, `base_url`, `data_base_url`, `max_steps` |
+| `user_task` | first line | `origin` (`user` or `trigger`), `task`, `base_url`, `data_base_url`, `max_steps` |
+| `trigger` | `--trigger`: after reading the context | `now`, `quiet_hours`, `signals`, `acted`, `task` or `reason` |
 | `tool_call` | the model asked for a tool | `step`, `tool`, `args`, `ok`, `duration_ms` and `usage` of the model call |
 | `tool_result` | the tool finished | `step`, `tool`, `args`, `ok`, `duration_ms` of the tool, `url`, `status`, `result` |
 | `final` | the model answered | `step`, `ok: true`, `duration_ms`, `usage`, `answer`, `exit_code: 0` |
@@ -150,4 +174,5 @@ python -m unittest
 `test_agent.py` runs the loop against scripted model replies and fake calendar data, so it needs no
 network and no tokens. It covers several steps, the step limit, failed steps, both new tools, missing data, bad arguments, and the log format.
 For Exercise 5 it also covers both conditions, approval (yes, no, no input, `AUTO_APPROVE`), a missing or invalid
-`CONDITION`, and that both conditions send the same prompt, tools and model.
+`CONDITION`, and that both conditions send the same prompt, tools and model. For Exercise 6: quiet
+hours (and their edges), no signal, a signal turned into a task, `NOW`, and `CONDITION` under the trigger.

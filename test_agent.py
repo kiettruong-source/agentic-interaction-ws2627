@@ -21,7 +21,7 @@ import agent.__main__ as agent
 
 ENV = {"OPENAI_BASE_URL": "http://model", "MODEL": "test-model", "OPENAI_API_KEY": "key",
        "DATA_BASE_URL": "http://data", "MAX_STEPS": "", "CONDITION": "direct", "AUTO_APPROVE": ""}
-SPEC_EVENTS = {"user_task", "tool_call", "tool_result", "final", "error",
+SPEC_EVENTS = {"user_task", "trigger", "tool_call", "tool_result", "final", "error",
                "approval_request", "approval_granted", "approval_denied"}
 DATA = {  # path under DATA_BASE_URL -> body; any other path is a 404
     "calendar/2026-10-29.json": {"date": "2026-10-29", "events": [{"title": "Standup Projektteam"}]},
@@ -81,7 +81,8 @@ class AgentLoopTest(unittest.TestCase):
                 mock.patch.dict(os.environ, env), \
                 mock.patch("sys.stdin", io.StringIO(stdin)), \
                 redirect_stdout(out), redirect_stderr(err):
-            code = agent.main(["agent", question] if question else ["agent"])
+            argv = question if isinstance(question, list) else [question] if question else []
+            code = agent.main(["agent", *argv])
             calendar = Path(tmp, "var", "calendar.jsonl")
             self.calendar = [json.loads(l) for l in calendar.read_text(encoding="utf-8").splitlines()] \
                 if calendar.exists() else []
@@ -366,3 +367,74 @@ class ConditionTest(unittest.TestCase):
         self.assertEqual(sent["preview"], sent["direct"])
         self.assertNotIn("preview", json.dumps(sent["direct"]))
         self.assertNotIn("direct", json.dumps(sent["direct"]).replace("direct ICE", ""))
+
+
+SIGNAL = {"type": "travel_time", "note": "Keine Reisezeit zwischen Standup (bis 10:00) und Werkstatt (ab 11:00)."}
+CONTEXT = {"now": "2026-10-29T07:20", "quiet_hours": ["22:00", "07:00"], "home": "Ulm", "signals": [SIGNAL]}
+
+
+class TriggerTest(unittest.TestCase):
+    run_agent, events = AgentLoopTest.run_agent, AgentLoopTest.events
+
+    def trigger(self, script, context=CONTEXT, **env):
+        with mock.patch.dict(DATA, {"context.json": context}):
+            return self.run_agent(script, question="--trigger", **env)
+
+    def test_a_signal_at_the_right_moment_becomes_a_task(self):
+        answer = "No train fits between 10:00 and 11:00, so I created nothing."
+        code, out, log, create = self.trigger([reply(None, day("2026-10-29")), reply(answer)])
+        self.assertEqual((code, out, self.calendar), (0, answer + "\n", []))
+        self.assertEqual(log[0]["origin"], "trigger")
+        (trigger,) = self.events(log, "trigger")
+        self.assertEqual((trigger["acted"], trigger["signals"], trigger["now"]), (True, [SIGNAL], "2026-10-29T07:20"))
+        task = create.call_args_list[0].kwargs["messages"][1]["content"]
+        self.assertIn(SIGNAL["note"], task)
+        self.assertIn("create nothing", task)
+        self.assertEqual(create.call_args_list[0].kwargs["messages"][0]["content"], agent.SYSTEM_PROMPT)
+
+    def test_a_requested_run_is_marked_as_such(self):
+        _, _, log, _ = self.run_agent([reply("hi")], question="Hi")
+        self.assertEqual(log[0]["origin"], "user")
+        self.assertEqual(self.events(log, "trigger"), [])
+
+    def test_within_quiet_hours_it_does_nothing_and_says_why(self):
+        for now in ("2026-10-29T22:00", "2026-10-29T23:10", "2026-10-30T00:00", "2026-10-30T06:59"):
+            code, out, log, create = self.trigger([], NOW=now)
+            self.assertEqual((code, create.call_count, self.calendar), (0, 0, []))
+            self.assertIn("quiet hours", out)
+            self.assertEqual(self.events(log, "trigger")[0]["acted"], False)
+
+    def test_quiet_hours_edges(self):
+        quiet = ["22:00", "07:00"]
+        self.assertTrue(agent.in_quiet_hours("2026-10-29T06:59", quiet))
+        self.assertFalse(agent.in_quiet_hours("2026-10-29T07:00", quiet))
+        self.assertFalse(agent.in_quiet_hours("2026-10-29T21:59", quiet))
+        self.assertTrue(agent.in_quiet_hours("2026-10-29T13:00", ["12:00", "14:00"]))  # same-day span
+        self.assertFalse(agent.in_quiet_hours("2026-10-29T13:00", None))
+
+    def test_without_a_signal_it_does_nothing(self):
+        for context in ({**CONTEXT, "signals": []}, {k: v for k, v in CONTEXT.items() if k != "signals"}):
+            code, out, _, create = self.trigger([], context=context)
+            self.assertEqual((code, create.call_count), (0, 0))
+            self.assertIn("no signal", out)
+
+    def test_now_replaces_the_context_time_for_the_model_too(self):
+        _, _, log, _ = self.run_agent([reply(None, call("{}", name="get_context")), reply("ok")],
+                                      question="What time is it?", NOW="2026-10-30T12:00")
+        self.assertEqual(self.events(log, "tool_result")[0]["result"]["now"], "2026-10-30T12:00")
+
+    def test_trigger_takes_no_task(self):
+        code, _, log, create = self.run_agent([], question=["--trigger", "book a train"])
+        self.assertEqual((code, create.call_count, log[0]["origin"]), (2, 0, "trigger"))
+
+    def test_a_bad_now_does_not_run(self):
+        code, _, _, create = self.trigger([], NOW="29.10.2026 23:10")
+        self.assertEqual((code, create.call_count), (2, 0))
+
+    def test_condition_still_decides_whether_to_ask(self):
+        buffer = call({"date": "2026-10-29", "start": "10:00", "end": "11:00", "title": "Reisezeit"},
+                      name="create_appointment")
+        code, _, log, _ = self.trigger([reply(None, buffer), reply("Not approved, nothing created.")],
+                                       CONDITION="preview")  # no input: denied
+        self.assertEqual((code, self.calendar), (0, []))
+        self.assertEqual(len(self.events(log, "approval_denied")), 1)
