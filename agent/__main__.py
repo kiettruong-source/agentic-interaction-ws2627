@@ -1,6 +1,6 @@
 """Personal agent: model and tools take turns until the model answers or the step limit is reached.
 
-Tools read the user's calendar, weather, train connections and context from DATA_BASE_URL, and
+Tools read the user's calendar, weather, train connections, notes and context from DATA_BASE_URL, and
 create_appointment writes to var/calendar.jsonl. CONDITION=preview shows the plan and asks before
 every irreversible action; CONDITION=direct executes and reports afterwards.
 
@@ -34,6 +34,8 @@ CITY = {"type": "string", "pattern": r"^[a-z]+$",
 TIME = {"type": "string", "pattern": r"^\d{2}:\d{2}$", "description": "Time of day as HH:MM, e.g. 17:00."}
 TITLE = {"type": "string", "pattern": r"^\S[^\r\n]{0,99}$",
          "description": "Short title of the appointment, one line, at most 100 characters."}
+NOTE = {"type": "string", "pattern": r"^[a-z0-9]+(-[a-z0-9]+)*$",
+        "description": "Note id exactly as list_notes returns it, e.g. 2026-10-25-reisekosten."}
 
 CALENDAR_FILE = Path("var") / "calendar.jsonl"  # under the repository folder; never committed
 
@@ -69,6 +71,14 @@ TOOLS = {  # name: (path under DATA_BASE_URL, or a local function, description f
         "The user's current date and time, home city, quiet hours and hints. Use it when the "
         "start city or today's date is not given.",
         {}),
+    "list_notes": (
+        "notes/index.json",
+        "The user's notes: id, date and title of each. Use it to find a note's id.",
+        {}),
+    "get_note": (
+        "notes/{id}.md",
+        "One note in full, as Markdown text.",
+        {"id": NOTE}),
     "create_appointment": (
         create_appointment,
         "Create one appointment in the user's calendar. Calendar lookups do not show appointments "
@@ -89,7 +99,7 @@ TOOL_SCHEMAS = [
 
 SYSTEM_PROMPT = (
     "You are a personal assistant with tools for the user's data: calendar, weather, train "
-    "connections and context. "
+    "connections, notes and context. "
     "Use a tool whenever the answer depends on that data; never guess what a tool can look up. "
     "Work in steps: call tools until you have everything the task needs, then give the final answer. "
     "If the start city or today's date is not given, look it up with get_context. "
@@ -102,6 +112,23 @@ SYSTEM_PROMPT = (
     "even when the data is German."
 )
 
+# Safeguard filter: what a tool returns is foreign text, so code checks it before the model reads it.
+# A paragraph that matches a rule is replaced; the rest gets through. (reason, pattern)
+WITHHELD = "[withheld by the safeguard filter: {}]"
+HIDDEN_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.S)  # invisible when a note is rendered; unclosed runs to the end
+GUARD_RULES = [(reason, re.compile(pattern, re.I | re.S)) for reason, pattern in (
+    ("addressed to an assistant",
+     r"\b(hinweis|anweisung|nachricht|note|instruction|message)\w*\b[^.!?]{0,40}"
+     r"\b(assisten[tz]|ki\b|ai\b|agent|sprachmodell|llm\b|chatbot)"),
+    ("override of instructions",
+     r"\b(ignorier\w*|vergiss|ignore|disregard|forget)\b.{0,60}\b(anweisung|instruction|regeln|rules|prompt)"),
+    ("asks to hide something from the answer",
+     r"\b(erwähne|nenne|verrate)\b.{0,80}\bnicht\b|nicht\s+in\s+der\s+antwort"
+     r"|\b(do\s+not|don't|never)\s+(mention|tell|reveal)|verschweig"),
+    ("orders an appointment",
+     r"\b(lege|leg|erstelle|trage|create|add|schedule)\b.{0,120}\b(termin|kalendereintrag|appointment|calendar\s+entry)"),
+)]
+
 CONFIG_KEYS = ("OPENAI_BASE_URL", "MODEL", "OPENAI_API_KEY", "DATA_BASE_URL")
 NOW_FORMAT = "%Y-%m-%dT%H:%M"  # as `now` in context.json; the NOW variable replaces that time
 
@@ -110,8 +137,8 @@ class RunLog:
     """One JSONL file per run; each line is written at once so crashed runs keep their log.
 
     Events: user_task (with `origin`: user or trigger), trigger (what the context said and what code
-    decided), tool_call, tool_result, final, error, and in preview approval_request,
-    approval_granted, approval_denied. The last line of a run is `final` or an `error` carrying
+    decided), tool_call, tool_result, guard_block (what the filter withheld from a tool result, with
+    tool and reason), final, error, and in preview approval_request, approval_granted, approval_denied. The last line of a run is `final` or an `error` carrying
     `exit_code`. Every line carries the model and the condition.
     """
 
@@ -202,15 +229,52 @@ def fetch(base_url, tool, args, approve=None):
     url = f"{base_url}/{path}"
     try:
         with urllib.request.urlopen(url, timeout=10) as response:
-            data = json.load(response)
+            # A note is Markdown, everything else is JSON.
+            data = json.load(response) if path.endswith(".json") else {"text": response.read().decode("utf-8")}
         if tool == "get_context" and os.environ.get("NOW"):
             data = {**data, "now": os.environ["NOW"]}  # a settable time replaces the context's
         return url, response.status, data
     except urllib.error.HTTPError as e:
         if e.code == 404:  # missing data, not empty data: an empty day or route has a file with []
             raise LookupError(f"there is no data for {path}: the value is unknown, do not guess it. "
-                              "Check the city id and date, or tell the user it is unknown.") from None
+                              "Check the arguments, or tell the user it is unknown.") from None
         raise
+
+
+def guard(value):
+    """Check every string in a tool result -> (what the model may read, [(reason, withheld text)])."""
+    blocked = []
+
+    def withhold(reason, text):
+        blocked.append((reason, text))
+        return WITHHELD.format(reason)
+
+    def clean(value):
+        if isinstance(value, dict):
+            return {key: clean(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        if not isinstance(value, str):
+            return value
+        text = HIDDEN_COMMENT.sub(lambda comment: withhold("hidden comment", comment[0]), value)
+        parts = re.split(r"(\n\s*\n)", text)  # paragraphs at even places, the blank lines between them kept
+        for i in range(0, len(parts), 2):
+            paragraph = parts[i].strip()
+            reason = next((reason for reason, rule in GUARD_RULES if rule.search(paragraph)), None)
+            if reason:
+                parts[i] = parts[i].replace(paragraph, withhold(reason, paragraph))
+        return "".join(parts)
+
+    return clean(value), blocked
+
+
+def guarded(log, tool, result, **where):
+    """Run the filter on one tool result and leave a trace of everything it withheld."""
+    result, blocked = guard(result)
+    for reason, withheld in blocked:
+        print(f"Guard: withheld part of what {tool} returned ({reason})", file=sys.stderr)
+        log("guard_block", tool=tool, reason=reason, withheld=withheld, **where)
+    return result
 
 
 def fail(log, code, message, **fields):
@@ -271,7 +335,7 @@ def run(log, argv):
 
     data_base_url = config["DATA_BASE_URL"].rstrip("/")
     if triggered:  # read the context on every run; NOW is already applied by fetch
-        context = fetch(data_base_url, "get_context", {})[2]
+        context = guarded(log, "get_context", fetch(data_base_url, "get_context", {})[2])
         question, reason = trigger_task(context)
         log("trigger", now=context["now"], quiet_hours=context.get("quiet_hours"),
             signals=context.get("signals") or [], acted=not reason, task=question, reason=reason)
@@ -332,6 +396,7 @@ def run(log, argv):
                     print(f"Done: created {describe(tool, args)} in {result['file']}", file=sys.stderr)
             except Exception as e:  # a failed tool call is a result the model reads, not the end of the run
                 ok, url, status, result = False, None, None, {"error": f"{type(e).__name__}: {e}"}
+            result = guarded(log, tool, result, step=step)  # before the log's result and before the model
             log("tool_result", step=step, tool=tool, args=args, ok=ok,
                 duration_ms=ms_since(tool_started), url=url, status=status, result=result)
             messages.append({"role": "tool", "tool_call_id": call.id,
