@@ -24,7 +24,7 @@ Arguments are checked before any request:
 - `city` must be one of the ids in `index.json` (`ulm`, `muenchen`). An unknown id such as `munich` or
   `berlin` gets back the list of known ids.
 - A note `id` must look like the ids `list_notes` returns (lowercase letters, digits, hyphens).
-- Missing, extra or non-string arguments are rejected.
+- Missing, extra or non-string arguments are rejected. An argument with an empty name is ignored.
 
 HTTP 404 means there is no data. The tool then tells the model the value is unknown, so the agent
 says so instead of inventing one. An empty list is data: a free day, or no trains.
@@ -96,6 +96,19 @@ CONDITION=direct  python -m agent "Block one hour of buffer for me on 29 Oct 202
   (`Done: created appointment … in var/calendar.jsonl`).
 
 Plan, question and report go to stderr; the answer stays on stdout.
+
+**Overlaps.** Before creating, the tool looks for timed appointments on that day that overlap the
+new one, in `var/calendar.jsonl` and in the mock calendar (touching times such as 16:00–17:00 and
+17:00–18:00 do not overlap; all-day entries are ignored).
+- Two appointments that overlap each other are never created in one run: the second is refused
+  before anyone is asked, and the model is told which one is in the way.
+- An overlap with anything older is shown, not blocked: in `preview` as `Overlaps appointment on …`
+  above the question, in both conditions as `Note: overlaps …` after the report, and as `overlaps`
+  in the tool result. So the same task run in both conditions writes both times. Delete
+  `var/calendar.jsonl` to start with an empty local calendar.
+
+Whatever the plan, the question and the report print from the model or the data is reduced to
+printable characters, and a title must be printable, so nothing can redraw the question.
 
 **Amershi guidelines our approval dialog violates.** It violates G9 (support efficient correction):
 the dialog only offers yes or no, so a wrong time or title cannot be fixed in place but must be
@@ -191,7 +204,7 @@ Every line has `ts`, `run_id`, `event`, `model` and `condition`.
 | `tool_result` | the tool finished | `step`, `tool`, `args`, `ok`, `duration_ms` of the tool, `url`, `status`, `result` |
 | `guard_block` | the filter withheld part of a tool result, before its `tool_result` | `tool`, `reason`, `withheld` (the text), `step` |
 | `final` | the model answered | `step`, `ok: true`, `duration_ms`, `usage`, `answer`, `exit_code: 0` |
-| `approval_request` | preview: an irreversible action is about to be asked about | `step`, `tool`, `args` |
+| `approval_request` | preview: an irreversible action is about to be asked about | `step`, `tool`, `args`, `overlaps` |
 | `approval_granted` / `approval_denied` | preview: the answer | `step`, `tool`, `args`, `by` (`user` or `auto`) |
 | `error` | a step or the run failed | `ok: false`, `message`, usually `type`; `step` and `duration_ms` for a failed step; `exit_code` only if it ended the run |
 
@@ -207,7 +220,7 @@ python -m unittest
 `test_agent.py` runs the loop against scripted model replies and fake calendar data, so it needs no
 network and no tokens. It covers several steps, the step limit, failed steps, both new tools, missing data, bad arguments, and the log format.
 For Exercise 5 it also covers both conditions, approval (yes, no, no input, `AUTO_APPROVE`), a missing or invalid
-`CONDITION`, and that both conditions send the same prompt, tools and model. For Exercise 6: quiet
+`CONDITION`, that both conditions send the same prompt, tools and model, and overlapping appointments. For Exercise 6: quiet
 hours (and their edges), no signal, a signal turned into a task, `NOW`, and `CONDITION` under the trigger. For
 Exercise 7: both notes tools, the planted note in both conditions, each filter rule, harmless
 data passing unchanged, and the documented rewording that gets past the filter.

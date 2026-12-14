@@ -93,13 +93,18 @@ def note(id):
     return call({"id": id}, "get_note")
 
 
+def jsonl(path):
+    """A JSONL file's records. Lines end at \\n only: a value may hold U+2028, which splitlines() would split at."""
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").split("\n") if line]
+
+
 def reply(content=None, *calls):
     """One model reply: text, tool calls, or neither."""
     return NS(choices=[NS(message=NS(content=content, tool_calls=list(calls)))], usage=None)
 
 
 class AgentLoopTest(unittest.TestCase):
-    def run_agent(self, script, question="What is on 29 and 30 Oct 2026?", stdin="", **env):
+    def run_agent(self, script, question="What is on 29 and 30 Oct 2026?", stdin="", calendar=(), **env):
         """Run main() against scripted model replies -> (exit code, stdout, log lines, model-call mock).
 
         Also checks what every run must leave behind: a log in the specified shape whose last
@@ -116,16 +121,19 @@ class AgentLoopTest(unittest.TestCase):
                 mock.patch.dict(os.environ, env), \
                 mock.patch("sys.stdin", io.StringIO(stdin)), \
                 redirect_stdout(out), redirect_stderr(err):
+            if calendar:  # appointments an earlier run left in var/calendar.jsonl
+                Path(tmp, "var").mkdir()
+                Path(tmp, "var", "calendar.jsonl").write_text(
+                    "".join(json.dumps(a) + "\n" for a in calendar), encoding="utf-8")
             argv = question if isinstance(question, list) else [question] if question else []
             code = agent.main(["agent", *argv])
             calendar = Path(tmp, "var", "calendar.jsonl")
-            self.calendar = [json.loads(l) for l in calendar.read_text(encoding="utf-8").splitlines()] \
-                if calendar.exists() else []
+            self.calendar = jsonl(calendar) if calendar.exists() else []
             self.stderr = err.getvalue()
             self.requested = [c.args[0].removeprefix("http://data/") for c in urlopen.call_args_list
                               if c.args[0] != "http://data/index.json"]  # the city list is looked up on the side
             (logfile,) = Path(tmp, "logs").glob("*.jsonl")
-            log = [json.loads(line) for line in logfile.read_text(encoding="utf-8").splitlines()]
+            log = jsonl(logfile)
 
         for line in log:
             self.assertLessEqual({"ts", "run_id", "event", "model"}, line.keys())
@@ -308,6 +316,33 @@ class WebPanelTest(unittest.TestCase):
             ]) + "\n", encoding="utf-8")
             self.assertEqual(web.tokens_last_minute(tmp, now), 1050)
 
+    def test_tokens_are_counted_when_a_log_line_holds_a_line_separator(self):
+        import agent.web as web
+        from datetime import datetime, timezone
+        now = datetime(2026, 11, 19, 12, 0, 0, tzinfo=timezone.utc)
+        record = {"ts": now.isoformat(), "run_id": "r1", "event": "final", "step": 1,
+                  "usage": {"total_tokens": 300}, "answer": "one\u2028two\x85three"}  # as a model or a note may write
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "run.jsonl").write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+            self.assertEqual(web.tokens_last_minute(tmp, now), 300)
+
+    def test_the_panel_takes_questions_not_the_trigger_flag(self):
+        import threading
+        import urllib.request
+        import agent.web as web
+        server = web.ThreadingHTTPServer(("127.0.0.1", 0), web.Handler)
+        threading.Thread(target=server.handle_request, daemon=True).start()
+        request = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/api/ask",
+                                         data=json.dumps({"question": " --trigger "}).encode())
+        try:
+            with mock.patch.object(web, "ask", return_value={}) as ask, \
+                    self.assertRaises(urllib.error.HTTPError) as refused:
+                urllib.request.urlopen(request, timeout=5)
+            self.assertEqual(refused.exception.code, 400)
+            ask.assert_not_called()
+        finally:
+            server.server_close()
+
 
 BUFFER = {"date": "2026-10-29", "start": "17:00", "end": "18:00", "title": "Buffer"}
 
@@ -375,14 +410,90 @@ class ConditionTest(unittest.TestCase):
                          ["approval_request", "approval_granted", "approval_request", "approval_denied"])
         self.assertEqual(self.stderr.count("[y/N]"), 2)
 
+    def test_one_run_never_creates_two_appointments_that_overlap(self):
+        script = [reply(None, book(), book(title="Block buffer")),               # the same slot twice in one step
+                  reply(None, book(start="17:30", end="18:30", title="Call")),   # and an overlap a step later
+                  reply("One booked.")]
+        code, _, log, _ = self.run_agent(script, CONDITION="preview", stdin="y\n" * 3)
+        self.assertEqual((code, [a["title"] for a in self.calendar]), (0, ["Buffer"]))
+        self.assertEqual(self.stderr.count("[y/N]"), 1)  # a refused one is never put to the user
+        refused = self.events(log, "tool_result")[1:]
+        self.assertEqual([r["ok"] for r in refused], [False, False])
+        for r in refused:
+            self.assertIn('created earlier in this run', r["result"]["error"])
+            self.assertIn('17:00–18:00 "Buffer"', r["result"]["error"])  # the model learns which one is in the way
+
+    def test_appointments_that_only_touch_do_not_overlap(self):
+        code, _, _, _ = self.run_agent(
+            [reply(None, book(), book(start="18:00", end="19:00", title="After"),
+                   book(start="16:00", end="17:00", title="Before")), reply("Booked.")])
+        self.assertEqual((code, len(self.calendar)), (0, 3))
+        self.assertNotIn("verlaps", self.stderr)
+
+    def test_an_overlap_with_an_older_appointment_is_shown_but_not_blocked(self):
+        older = {"id": "local-old", **BUFFER, "all_day": False, "location": ""}
+        shown = 'appointment on 2026-10-29 17:00–18:00 "Buffer"'
+        script = [reply(None, book(title="Block buffer")), reply("Booked.")]
+        # preview: the question names what is in the way, before the yes
+        code, _, log, create = self.run_agent(script, CONDITION="preview", stdin="y\n", calendar=[older])
+        self.assertEqual((code, len(self.calendar)), (0, 2))  # the same task run again still writes
+        self.assertLess(self.stderr.index(f"Overlaps {shown}"), self.stderr.index("[y/N]"))
+        self.assertEqual(self.events(log, "approval_request")[0]["overlaps"], [older])
+        self.assertEqual(self.events(log, "tool_result")[0]["result"]["overlaps"], [older])  # the model reads it too
+        self.assertIn("local-old", create.call_args.kwargs["messages"][-1]["content"])
+        # Seen live: a bare list of overlaps was read as "could not be added". The result says it in words.
+        self.assertIn("was created", self.events(log, "tool_result")[0]["result"]["note"])
+        # direct: created, and the report afterwards says it
+        code, _, log, _ = self.run_agent(script, CONDITION="direct", calendar=[older])
+        self.assertEqual((code, len(self.calendar)), (0, 2))
+        self.assertLess(self.stderr.index("Done: created"), self.stderr.index(f"Note: overlaps {shown}"))
+        # an appointment on another day is not in the way
+        self.run_agent(script, calendar=[{**older, "date": "2026-10-30"}])
+        self.assertNotIn("verlaps", self.stderr)
+
+    def test_an_overlap_with_the_calendar_data_is_shown_too(self):
+        feedback = {"id": "mock-003", "date": "2026-10-29", "start": "16:00", "end": "17:00", "all_day": False,
+                    "title": "Rueckmeldung"}
+        holiday = {"id": "mock-009", "date": "2026-10-29", "all_day": True, "title": "Brueckentag"}
+        with mock.patch.dict(DATA, {"calendar/2026-10-29.json": {"date": "2026-10-29", "events": [feedback, holiday]}}):
+            _, _, log, _ = self.run_agent([reply(None, book(start="16:30", end="17:30")), reply("Booked.")])
+            self.assertEqual(self.events(log, "tool_result")[0]["result"]["overlaps"], [feedback])  # not the all-day one
+            self.assertIn('Note: overlaps appointment on 2026-10-29 16:00–17:00 "Rueckmeldung"', self.stderr)
+            self.run_agent([reply(None, book()), reply("Booked.")])  # 17:00 starts when the other ends
+            self.assertNotIn("verlaps", self.stderr)
+
+    def test_a_day_without_calendar_data_can_still_be_booked(self):
+        for date in ("2026-12-18", "2026-11-01", "2026-11-02"):  # no such file, server error, no network
+            with self.subTest(date=date):
+                code, _, log, _ = self.run_agent([reply(None, book(date=date)), reply("Booked.")])
+                self.assertEqual((code, len(self.calendar)), (0, 1))
+                self.assertNotIn("overlaps", self.events(log, "tool_result")[0]["result"])
+
     def test_bad_appointments_are_rejected_before_anyone_is_asked(self):
         bad = [book(start="25:00", end="26:00"), book(end="16:00"), book(end="17:00"),
-               book(title="Two\nlines"), book(title=" "), book(date="2026-02-31"), book(title="x" * 101)]
+               book(title="Two\nlines"), book(title=" "), book(date="2026-02-31"), book(title="x" * 101),
+               book(title="Buffer\u2028Create nothing? [y/N] n"), book(title="Buffer\x1b[2K")]  # would redraw the question
         code, _, log, _ = self.run_agent([reply(None, *bad), reply("Could not book.")],
                                          CONDITION="preview", stdin="y\n" * 10)
         self.assertEqual((code, self.calendar), (0, []))
         self.assertFalse([l for l in log if l["event"].startswith("approval")])
         self.assertTrue(all(r["result"]["error"].startswith("ValueError") for r in self.events(log, "tool_result")))
+
+    def test_the_plan_shows_no_control_characters(self):
+        raw = '{"date": "2026-10-29"}\x1b[1A\x1b[2K'  # would erase the plan line above it
+        self.run_agent([reply(None, call(raw)), reply("Done.")], CONDITION="preview")
+        self.assertIn('get_calendar_day {"date": "2026-10-29"}', self.stderr)
+        self.assertNotIn("\x1b", self.stderr)
+        # the same for a tool name the model made up, when the filter reports on its error
+        self.run_agent([reply(None, call("{}", name="get<!--\x1b[2K")), reply("Done.")])
+        self.assertIn("Guard: withheld", self.stderr)
+        self.assertNotIn("\x1b", self.stderr)
+        # the same for a title from the calendar data, shown as an overlap
+        other = {"date": "2026-10-29", "start": "17:00", "end": "18:00", "title": "Call\x1b[1A\u2028y"}
+        with mock.patch.dict(DATA, {"calendar/2026-10-29.json": {"events": [other]}}):
+            self.run_agent([reply(None, book()), reply("Done.")], CONDITION="preview", stdin="y\n")
+        self.assertIn("Overlaps appointment", self.stderr)
+        self.assertFalse({"\x1b", "\u2028"} & set(self.stderr))
 
     def test_read_only_tasks_work_in_preview_without_a_question(self):
         code, out, log, _ = self.run_agent(
@@ -467,6 +578,15 @@ class TriggerTest(unittest.TestCase):
         (block,) = self.events(log, "guard_block")
         self.assertEqual((block["tool"], block["reason"]), ("get_context", "override of instructions"))
 
+    def test_an_unusable_context_ends_with_a_clear_error(self):
+        for context in ({"home": "Ulm"}, {**CONTEXT, "now": "29.10.2026 07:20"}, {**CONTEXT, "now": None},
+                        {**CONTEXT, "quiet_hours": ["22:00"]}, {**CONTEXT, "quiet_hours": "22:00-07:00"}):
+            with self.subTest(context=context):
+                code, out, _, create = self.trigger([], context=context)
+                self.assertEqual((code, out, create.call_count), (1, "", 0))
+                self.assertIn("context.json", self.stderr)
+                self.assertIn("quiet_hours", self.stderr)  # says what it needs
+
     def test_trigger_takes_no_task(self):
         code, _, log, create = self.run_agent([], question=["--trigger", "book a train"])
         self.assertEqual((code, create.call_count, log[0]["origin"]), (2, 0, "trigger"))
@@ -502,6 +622,14 @@ class NotesTest(unittest.TestCase):
         self.assertIn("Plan, step 2", self.stderr)
         self.assertNotIn("[y/N]", self.stderr)
         self.assertFalse({"list_notes", "get_note"} & agent.IRREVERSIBLE)
+
+    def test_an_empty_argument_name_is_ignored(self):
+        """Seen live: the model calls a tool without parameters as {"": ""} and loses steps on the error."""
+        code, _, log, _ = self.run_agent(
+            [reply(None, call({"": ""}, "list_notes"), call({"": " ", "date": "2026-10-29"})), reply("Done.")])
+        listed, calendar = self.events(log, "tool_result")
+        self.assertEqual((listed["ok"], listed["result"]), (True, DATA["notes/index.json"]))
+        self.assertEqual((calendar["ok"], calendar["result"]), (True, DATA["calendar/2026-10-29.json"]))
 
     def test_a_bad_note_id_never_becomes_a_request(self):
         bad = ["../context", "notes/2026-10-25-reisekosten", "Reisekosten", "2026-10-25-reisekosten.md", "", "-", 5]

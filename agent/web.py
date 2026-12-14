@@ -42,7 +42,9 @@ def tokens_last_minute(logs_dir=None, now=None):
     for path in Path(logs_dir or REPO_DIR / "logs").glob("*.jsonl"):
         if path.stat().st_mtime < time.time() - WINDOW - 5:
             continue  # untouched for a minute: nothing in it can count
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in path.read_text(encoding="utf-8").split("\n"):  # not splitlines(): U+2028 in an answer is no line end
+            if not line:
+                continue
             record = json.loads(line)
             usage, key = record.get("usage"), (record.get("run_id"), record.get("step"))
             if usage and key not in seen and datetime.fromisoformat(record["ts"]) >= since:
@@ -97,6 +99,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("question must be a non-empty string")
             if len(question) > MAX_QUESTION:
                 raise ValueError(f"question is longer than {MAX_QUESTION} characters")
+            if question.strip() == "--trigger":  # the loop would read it as its flag and act on its own
+                raise ValueError("the panel takes questions; start --trigger from a terminal")
         except (ValueError, KeyError, TypeError) as e:
             return self.reply(400, {"error": f"bad request: {e}"})
         self.reply(200, ask(question.strip()))

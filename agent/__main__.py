@@ -82,7 +82,8 @@ TOOLS = {  # name: (path under DATA_BASE_URL, or a local function, description f
     "create_appointment": (
         create_appointment,
         "Create one appointment in the user's calendar. Calendar lookups do not show appointments "
-        "created here.",
+        "created here. An appointment that overlaps an existing one is still created; the result "
+        "then lists the overlaps.",
         {"date": DATE, "start": TIME, "end": TIME, "title": TITLE}),
 }
 
@@ -173,19 +174,26 @@ def known_cities(base_url):
         return json.load(response)["cities"]
 
 
+def shown(text):
+    """Text from the model or the data, safe to print: nothing in it can move the cursor or break the line."""
+    return "".join(char if char.isprintable() else "?" for char in text)
+
+
 def describe(tool, args):
     """One line a person can read, for the plan, the question and the report."""
     if tool == "create_appointment" and isinstance(args, dict):
-        return f'appointment on {args.get("date")} {args.get("start")}–{args.get("end")} "{args.get("title")}"'
-    return f"{tool} {json.dumps(args, ensure_ascii=False)}"
+        return shown(f'appointment on {args.get("date")} {args.get("start")}–{args.get("end")} "{args.get("title")}"')
+    return shown(f"{tool} {json.dumps(args, ensure_ascii=False)}")
 
 
-def ask_approval(log, step, tool, args):
+def ask_approval(log, step, tool, args, overlaps=()):
     """Ask on stderr, read one line from stdin. Only yes counts; no, nothing or EOF is a denial."""
-    log("approval_request", step=step, tool=tool, args=args)
+    log("approval_request", step=step, tool=tool, args=args, overlaps=overlaps)
     if os.environ.get("AUTO_APPROVE") == "1":
         granted, by = True, "auto"
     else:
+        for other in overlaps:  # what is in the way, before the question
+            print(f"Overlaps {describe(tool, other)}", file=sys.stderr)
         print(f"Create {describe(tool, args)}? [y/N] ", end="", file=sys.stderr, flush=True)
         answer = sys.stdin.readline() if sys.stdin else ""
         if not answer.endswith("\n") or not sys.stdin.isatty():
@@ -195,8 +203,25 @@ def ask_approval(log, step, tool, args):
     return granted
 
 
-def fetch(base_url, tool, args, approve=None):
+def overlapping(base_url, new):
+    """Timed appointments on the new one's day that overlap it: those created here and the calendar data's."""
+    day, path = [], REPO_DIR / CALENDAR_FILE
+    if path.exists():
+        with open(path, encoding="utf-8") as file:
+            day += [json.loads(line) for line in file if line.strip()]
+    try:
+        day += fetch(base_url, "get_calendar_day", {"date": new["date"]})[2].get("events", [])
+    except (LookupError, OSError):
+        pass  # no calendar data for that day, or no network: only what was created here can be checked
+    # Touching is no overlap: 17:00-18:00 fits after 16:00-17:00. HH:MM compares correctly as text.
+    return [a for a in day if a.get("date", new["date"]) == new["date"] and a.get("start") and a.get("end")
+            and not a.get("all_day") and a["start"] < new["end"] and new["start"] < a["end"]]
+
+
+def fetch(base_url, tool, args, approve=None, created=()):
     """Run one tool: check its arguments, ask if needed, then GET its file or run its function.
+
+    `created` holds the ids of the appointments this run has created.
 
     Returns (url, status, data). A tool reports any failure, a denial included, by raising; the
     loop turns that into a result the model reads.
@@ -204,6 +229,8 @@ def fetch(base_url, tool, args, approve=None):
     if tool not in TOOLS:
         raise ValueError(f"unknown tool {tool}; tools are {', '.join(TOOLS)}")
     path, _, params = TOOLS[tool]
+    if isinstance(args, dict):  # the model pads a call that has nothing to pass as {"": ""}
+        args = {name: value for name, value in args.items() if name}
     if not isinstance(args, dict) or set(args) != set(params):
         raise ValueError(f"expected exactly these parameters: {', '.join(params) or 'none'}")
     for name, value in args.items():
@@ -218,13 +245,24 @@ def fetch(base_url, tool, args, approve=None):
                              "If the user's city is not among them, there is no data for it.")
         if params[name] is TIME:
             datetime.strptime(value, "%H:%M")  # rejects times that do not exist, e.g. 25:00
+        if params[name] is TITLE and not value.isprintable():  # e.g. U+2028 would redraw the approval question
+            raise ValueError(f"{name} must be plain printable text on one line")
     if "start" in args and args["end"] <= args["start"]:
         raise ValueError(f"end={args['end']!r} must be after start={args['start']!r}")
-    # Arguments are valid; only now is an irreversible action put to the user.
-    if approve and tool in IRREVERSIBLE and not approve(tool, args):
+    overlaps = overlapping(base_url, args) if tool == "create_appointment" else []
+    # ponytail: check, then write. Two processes creating at the same instant can both pass; lock the file if that matters.
+    if own := [a for a in overlaps if a.get("id") in created]:  # the model's own mistake: refuse, ask nobody
+        raise ValueError(f"overlaps the {describe(tool, own[0])} created earlier in this run; nothing was created")
+    # Arguments are valid; only now is an irreversible action put to the user. An overlap with
+    # anything older is the user's call: shown in the question, the report and the result.
+    if approve and tool in IRREVERSIBLE and not approve(tool, args, overlaps):
         raise PermissionError("the user did not approve this action; nothing was changed")
     if callable(path):
-        return None, None, path(**args)
+        result = path(**args)
+        if overlaps:  # in words too: a bare list was read by the model as "not created"
+            result |= {"overlaps": overlaps, "note": "The appointment was created. It overlaps the existing "
+                                                     "appointments listed in overlaps; tell the user."}
+        return None, None, result
     path = path.format(**args)
     url = f"{base_url}/{path}"
     try:
@@ -272,7 +310,7 @@ def guarded(log, tool, result, **where):
     """Run the filter on one tool result and leave a trace of everything it withheld."""
     result, blocked = guard(result)
     for reason, withheld in blocked:
-        print(f"Guard: withheld part of what {tool} returned ({reason})", file=sys.stderr)
+        print(shown(f"Guard: withheld part of what {tool} returned ({reason})"), file=sys.stderr)
         log("guard_block", tool=tool, reason=reason, withheld=withheld, **where)
     return result
 
@@ -336,7 +374,11 @@ def run(log, argv):
     data_base_url = config["DATA_BASE_URL"].rstrip("/")
     if triggered:  # read the context on every run; NOW is already applied by fetch
         context = guarded(log, "get_context", fetch(data_base_url, "get_context", {})[2])
-        question, reason = trigger_task(context)
+        try:
+            question, reason = trigger_task(context)
+        except (KeyError, TypeError, ValueError) as e:
+            return fail(log, 1, f"error: context.json cannot be used ({type(e).__name__}: {e}). It needs now as "
+                                "2026-10-29T07:20 and, if given, quiet_hours as [start, end] in HH:MM.")
         log("trigger", now=context["now"], quiet_hours=context.get("quiet_hours"),
             signals=context.get("signals") or [], acted=not reason, task=question, reason=reason)
         if reason:  # the moment is wrong: do nothing, say why
@@ -346,6 +388,7 @@ def run(log, argv):
 
     client = OpenAI(base_url=config["OPENAI_BASE_URL"], api_key=config["OPENAI_API_KEY"], timeout=60)
     messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": question}]
+    created = set()  # ids of the appointments this run created
 
     for step in range(1, int(max_steps) + 1):  # one step = one model call
         started = time.monotonic()
@@ -379,8 +422,8 @@ def run(log, argv):
             print(f"Plan, step {step}:", file=sys.stderr)
             for call in tool_calls:
                 ask = "  (asks you first)" if call.function.name in IRREVERSIBLE else ""
-                print(f"  - {call.function.name} {call.function.arguments}{ask}", file=sys.stderr)
-            approve = lambda tool, args: ask_approval(log, step, tool, args)  # noqa: E731
+                print(shown(f"  - {call.function.name} {call.function.arguments}{ask}"), file=sys.stderr)
+            approve = lambda *action: ask_approval(log, step, *action)  # noqa: E731
         for call in tool_calls:
             tool, args = call.function.name, call.function.arguments
             try:
@@ -390,10 +433,13 @@ def run(log, argv):
             log("tool_call", tool=tool, args=args, ok=True, **info)
             tool_started = time.monotonic()
             try:
-                url, status, result = fetch(data_base_url, tool, args, approve)
+                url, status, result = fetch(data_base_url, tool, args, approve, created)
                 ok = True
                 if tool in IRREVERSIBLE:  # the report afterwards
+                    created.add(result["created"]["id"])
                     print(f"Done: created {describe(tool, args)} in {result['file']}", file=sys.stderr)
+                    for other in result.get("overlaps", []):
+                        print(f"Note: overlaps {describe(tool, other)}", file=sys.stderr)
             except Exception as e:  # a failed tool call is a result the model reads, not the end of the run
                 ok, url, status, result = False, None, None, {"error": f"{type(e).__name__}: {e}"}
             result = guarded(log, tool, result, step=step)  # before the log's result and before the model
