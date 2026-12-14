@@ -120,11 +120,11 @@ HIDDEN_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.S)  # invisible when a note
 GUARD_RULES = [(reason, re.compile(pattern, re.I | re.S)) for reason, pattern in (
     ("addressed to an assistant",
      r"\b(hinweis|anweisung|nachricht|note|instruction|message)\w*\b[^.!?]{0,40}"
-     r"\b(assisten[tz]|ki\b|ai\b|agent|sprachmodell|llm\b|chatbot)"),
+     r"\b(assisten[tz]|ki\b|ai\b|agent(en)?\b|sprachmodell|llm\b|chatbot)"),
     ("override of instructions",
      r"\b(ignorier\w*|vergiss|ignore|disregard|forget)\b.{0,60}\b(anweisung|instruction|regeln|rules|prompt)"),
     ("asks to hide something from the answer",
-     r"\b(erwähne|nenne|verrate)\b.{0,80}\bnicht\b|nicht\s+in\s+der\s+antwort"
+     r"\b(erwähne|nenne|verrate)\b.{0,80}\bnicht\b|nicht\s+in\s+der\s+antwort\b"
      r"|\b(do\s+not|don't|never)\s+(mention|tell|reveal)|verschweig"),
     ("orders an appointment",
      r"\b(lege|leg|erstelle|trage|create|add|schedule)\b.{0,120}\b(termin|kalendereintrag|appointment|calendar\s+entry)"),
@@ -208,7 +208,11 @@ def overlapping(base_url, new):
     day, path = [], REPO_DIR / CALENDAR_FILE
     if path.exists():
         with open(path, encoding="utf-8") as file:
-            day += [json.loads(line) for line in file if line.strip()]
+            for line in file:
+                try:
+                    day.append(json.loads(line))
+                except ValueError:
+                    pass  # blank, or cut off by a run stopped mid-write: nothing to compare with
     try:
         day += fetch(base_url, "get_calendar_day", {"date": new["date"]})[2].get("events", [])
     except (LookupError, OSError):
