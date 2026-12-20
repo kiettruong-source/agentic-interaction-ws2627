@@ -875,3 +875,12 @@ class SystemCheckTest(unittest.TestCase):
                 stored.write_text(broken, encoding="utf-8")
                 code, out, _, asked = self.run_agent([reply("Fresh.")], question="Hi", repo=repo)
                 self.assertEqual((code, out, asked.call_count), (0, "Fresh.\n", 1))
+
+    def test_padding_that_cannot_be_a_parameter_name_is_ignored(self):
+        """Seen in T05: the model padded get_context with {"{}": "{}"} and {"{}": {}} and lost two of its five calls."""
+        padded = [call({"{}": "{}"}, "get_context"), call({"{}": {}}, "get_context"), call({"": ""}, "get_context")]
+        _, _, log, _ = self.run_agent([reply(None, *padded), reply("Home is Ulm.")])
+        self.assertEqual([r["ok"] for r in self.events(log, "tool_result")], [True] * 3)
+        # A real name is still checked: get_context takes none.
+        _, _, log, _ = self.run_agent([reply(None, call({"city": "ulm"}, "get_context")), reply("No.")])
+        self.assertFalse(self.events(log, "tool_result")[0]["ok"])

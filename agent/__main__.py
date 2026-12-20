@@ -239,8 +239,8 @@ def fetch(base_url, tool, args, approve=None, created=()):
     if tool not in TOOLS:
         raise ValueError(f"unknown tool {tool}; tools are {', '.join(TOOLS)}")
     path, _, params = TOOLS[tool]
-    if isinstance(args, dict):  # the model pads a call that has nothing to pass as {"": ""}
-        args = {name: value for name, value in args.items() if name}
+    if isinstance(args, dict):  # the model pads a call that has nothing to pass as {"": ""} or {"{}": {}}
+        args = {name: value for name, value in args.items() if name.isidentifier()}
     if not isinstance(args, dict) or set(args) != set(params):
         raise ValueError(f"expected exactly these parameters: {', '.join(params) or 'none'}")
     for name, value in args.items():
