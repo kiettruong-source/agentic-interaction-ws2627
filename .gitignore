@@ -3,3 +3,4 @@ logs/
 __pycache__/
 .venv/
 var/
+eval/results.jsonl

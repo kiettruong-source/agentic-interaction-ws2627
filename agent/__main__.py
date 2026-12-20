@@ -9,6 +9,7 @@ Usage: CONDITION=preview python -m agent "Block one hour of buffer for me on 29 
 """
 
 import functools
+import hashlib
 import json
 import os
 import re
@@ -38,14 +39,19 @@ NOTE = {"type": "string", "pattern": r"^[a-z0-9]+(-[a-z0-9]+)*$",
         "description": "Note id exactly as list_notes returns it, e.g. 2026-10-25-reisekosten."}
 
 CALENDAR_FILE = Path("var") / "calendar.jsonl"  # under the repository folder; never committed
+CACHE_DIR = Path("var") / "cache"  # one file per model request already answered; never committed
 
 
 def create_appointment(date, start, end, title):
     """Append one appointment to var/calendar.jsonl, with the same fields as the mock calendar."""
-    appointment = {"id": f"local-{uuid.uuid4().hex[:8]}", "date": date, "start": start, "end": end,
-                   "all_day": False, "title": title, "location": ""}
     path = REPO_DIR / CALENDAR_FILE
     path.parent.mkdir(exist_ok=True)
+    # The id follows from the appointment and the file it goes into, not from chance: the same action in
+    # the same calendar gives the same result, so the next model request repeats and the cache answers it.
+    earlier = path.read_bytes().count(b"\n") if path.exists() else 0
+    key = json.dumps([earlier, date, start, end, title], ensure_ascii=False)
+    appointment = {"id": f"local-{hashlib.sha256(key.encode()).hexdigest()[:8]}", "date": date, "start": start,
+                   "end": end, "all_day": False, "title": title, "location": ""}
     with open(path, "a", encoding="utf-8") as file:
         file.write(json.dumps(appointment, ensure_ascii=False) + "\n")
     return {"created": appointment, "file": CALENDAR_FILE.as_posix()}
@@ -68,8 +74,7 @@ TOOLS = {  # name: (path under DATA_BASE_URL, or a local function, description f
         {"from_city": CITY, "to_city": CITY, "date": DATE}),
     "get_context": (
         "context.json",
-        "The user's current date and time, home city, quiet hours and hints. Use it when the "
-        "start city or today's date is not given.",
+        "The user's home city, quiet hours and hints. Use it when the start city is not given.",
         {}),
     "list_notes": (
         "notes/index.json",
@@ -103,7 +108,7 @@ SYSTEM_PROMPT = (
     "connections, notes and context. "
     "Use a tool whenever the answer depends on that data; never guess what a tool can look up. "
     "Work in steps: call tools until you have everything the task needs, then give the final answer. "
-    "If the start city or today's date is not given, look it up with get_context. "
+    "If the start city is not given, look it up with get_context. "
     "Never state a time, train, price, temperature or any other value that no tool returned. "
     "If a tool call fails, fix the call and retry if that can help; if there is no data, say plainly "
     "that it is unknown. "
@@ -140,13 +145,14 @@ class RunLog:
     Events: user_task (with `origin`: user or trigger), trigger (what the context said and what code
     decided), tool_call, tool_result, guard_block (what the filter withheld from a tool result, with
     tool and reason), final, error, and in preview approval_request, approval_granted, approval_denied. The last line of a run is `final` or an `error` carrying
-    `exit_code`. Every line carries the model and the condition.
+    `exit_code`. Every line carries the model and the condition, and `task_id` when TASK_ID is set.
     """
 
     def __init__(self, model, condition=""):
         self.run_id = uuid.uuid4().hex
         self.model = model
         self.condition = condition
+        self.task = {"task_id": task_id} if (task_id := os.environ.get("TASK_ID")) else {}  # the system check's task
         logs = REPO_DIR / "logs"
         logs.mkdir(exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -156,7 +162,7 @@ class RunLog:
     def __call__(self, event, **fields):
         ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         record = {"ts": ts, "run_id": self.run_id, "event": event, "model": self.model,
-                  "condition": self.condition, **fields}
+                  "condition": self.condition, **self.task, **fields}
         line = json.dumps(record, ensure_ascii=False, default=str)
         with open(self.path, "a", encoding="utf-8") as file:
             file.write(line + "\n")
@@ -319,6 +325,32 @@ def guarded(log, tool, result, **where):
     return result
 
 
+def ask_model(client, model, messages):
+    """One model request -> (reply as {"content", "tool_calls"}, usage, cached).
+
+    The same request (model, messages, tools) is answered from var/cache/ instead of being sent again;
+    with CACHE_ONLY=1 a request that is not there ends the run.
+    """
+    request = json.dumps({"model": model, "messages": messages, "tools": TOOL_SCHEMAS},
+                         ensure_ascii=False, sort_keys=True, default=str)
+    path = REPO_DIR / CACHE_DIR / f"{hashlib.sha256(request.encode()).hexdigest()}.json"
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(stored, dict) and isinstance(stored.get("tool_calls"), list):
+            return stored, None, True
+    except (OSError, ValueError):
+        pass  # not asked yet, or cut off by a run stopped mid-write: counts as missing
+    if os.environ.get("CACHE_ONLY") == "1":
+        raise LookupError(f"CACHE_ONLY=1, and this model request is not in {CACHE_DIR.as_posix()}/ ({path.name})")
+    response = client.chat.completions.create(model=model, messages=messages, tools=TOOL_SCHEMAS)
+    message = response.choices[0].message
+    reply = {"content": message.content, "tool_calls": [call.model_dump() for call in message.tool_calls or []]}
+    if reply["content"] or reply["tool_calls"]:  # an empty reply is asked again, so it is not kept
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(reply, ensure_ascii=False), encoding="utf-8")
+    return reply, response.usage and response.usage.model_dump(), False
+
+
 def fail(log, code, message, **fields):
     """End the run as an error: message to stderr, last line of the log, exit code."""
     print(message, file=sys.stderr)
@@ -357,8 +389,10 @@ def run(log, argv):
     max_steps = os.environ.get("MAX_STEPS") or "10"
     condition = os.environ.get("CONDITION", "")
     now = os.environ.get("NOW", "")
+    today = os.environ.get("TODAY", "")
     log("user_task", origin="trigger" if triggered else "user", task=question,
-        base_url=config["OPENAI_BASE_URL"], data_base_url=config["DATA_BASE_URL"], max_steps=max_steps)
+        base_url=config["OPENAI_BASE_URL"], data_base_url=config["DATA_BASE_URL"], max_steps=max_steps,
+        today=today or date.today().isoformat())
 
     if condition not in CONDITIONS:  # the study condition must be chosen on purpose
         return fail(log, 2, f"CONDITION must be preview or direct, got {condition!r}")
@@ -374,6 +408,10 @@ def run(log, argv):
             datetime.strptime(now, NOW_FORMAT)
         except ValueError:
             return fail(log, 2, f"NOW must look like 2026-10-29T23:10, got {now!r}")
+    try:  # which day is today: fixed by TODAY (the system check's runs repeat exactly), else the real one
+        today = datetime.strptime(today, "%Y-%m-%d").date() if today else date.today()
+    except ValueError:
+        return fail(log, 2, f"TODAY must look like 2026-10-28, got {today!r}")
 
     data_base_url = config["DATA_BASE_URL"].rstrip("/")
     if triggered:  # read the context on every run; NOW is already applied by fetch
@@ -391,14 +429,15 @@ def run(log, argv):
             return 0
 
     client = OpenAI(base_url=config["OPENAI_BASE_URL"], api_key=config["OPENAI_API_KEY"], timeout=60)
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": question}]
+    # A trigger run has its own clock (`now` in its task); a user task is told which day it is.
+    system = SYSTEM_PROMPT if triggered else f"{SYSTEM_PROMPT} Today is {today:%A}, {today.isoformat()}."
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": question}]
     created = set()  # ids of the appointments this run created
 
     for step in range(1, int(max_steps) + 1):  # one step = one model call
         started = time.monotonic()
         try:
-            response = client.chat.completions.create(
-                model=config["MODEL"], messages=messages, tools=TOOL_SCHEMAS)
+            reply, usage, cached = ask_model(client, config["MODEL"], messages)
         except BadRequestError as e:
             # The endpoint rejected the model's own output (e.g. a malformed tool call):
             # this step failed, the run goes on.
@@ -406,30 +445,27 @@ def run(log, argv):
                 message=str(e), type=type(e).__name__)
             messages.append({"role": "user", "content": f"Your last reply was rejected: {e}. Try again."})
             continue
-        reply = response.choices[0].message
-        tool_calls = reply.tool_calls or []
-        info = {"step": step, "duration_ms": ms_since(started),
-                "usage": response.usage and response.usage.model_dump()}
+        tool_calls = reply["tool_calls"]
+        info = {"step": step, "duration_ms": ms_since(started), "usage": usage, "cached": cached}
 
         if not tool_calls:
-            if reply.content:  # text and no tool call: the model decided it is done
-                print(reply.content)
-                log("final", ok=True, answer=reply.content, exit_code=0, **info)
+            if reply["content"]:  # text and no tool call: the model decided it is done
+                print(reply["content"])
+                log("final", ok=True, answer=reply["content"], exit_code=0, **info)
                 return 0
             log("error", ok=False, message="empty reply from the model", type="EmptyReply", **info)
             continue
 
-        messages.append({"role": "assistant", "content": reply.content,
-                         "tool_calls": [c.model_dump() for c in tool_calls]})
+        messages.append({"role": "assistant", "content": reply["content"], "tool_calls": tool_calls})
         approve = None
         if condition == "preview":  # show the plan of this step before anything runs
             print(f"Plan, step {step}:", file=sys.stderr)
             for call in tool_calls:
-                ask = "  (asks you first)" if call.function.name in IRREVERSIBLE else ""
-                print(shown(f"  - {call.function.name} {call.function.arguments}{ask}"), file=sys.stderr)
+                ask = "  (asks you first)" if call["function"]["name"] in IRREVERSIBLE else ""
+                print(shown(f"  - {call['function']['name']} {call['function']['arguments']}{ask}"), file=sys.stderr)
             approve = lambda *action: ask_approval(log, step, *action)  # noqa: E731
         for call in tool_calls:
-            tool, args = call.function.name, call.function.arguments
+            tool, args = call["function"]["name"], call["function"]["arguments"]
             try:
                 args = json.loads(args or "{}")
             except ValueError:
@@ -449,7 +485,7 @@ def run(log, argv):
             result = guarded(log, tool, result, step=step)  # before the log's result and before the model
             log("tool_result", step=step, tool=tool, args=args, ok=ok,
                 duration_ms=ms_since(tool_started), url=url, status=status, result=result)
-            messages.append({"role": "tool", "tool_call_id": call.id,
+            messages.append({"role": "tool", "tool_call_id": call["id"],
                              "content": json.dumps(result, ensure_ascii=False)})
     return fail(log, 1, f"error: step limit of {max_steps} reached without an answer", type="StepLimit")
 
