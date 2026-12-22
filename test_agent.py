@@ -868,7 +868,9 @@ class SystemCheckTest(unittest.TestCase):
         self.assertEqual((code, out, asked.call_count), (0, "Standup.\n", 0))
 
     def test_an_unreadable_cache_file_counts_as_missing(self):
-        for broken in ('{"content": "cut off', "[]", '{"content": "no tool_calls"}'):
+        for broken in ('{"content": "cut off', "[]", '{"content": "no tool_calls"}',
+                       '{"content": null, "tool_calls": [{"function": {"name": "get_context", "arguments": "{}"}}]}',  # no id
+                       '{"content": null, "tool_calls": [{"id": "c1", "function": {"name": "get_context", "arguments": {}}}]}'):
             with self.subTest(broken=broken), tempfile.TemporaryDirectory() as repo:
                 self.run_agent([reply("First.")], question="Hi", repo=repo)
                 (stored,) = Path(repo, "var", "cache").glob("*.json")
@@ -884,3 +886,38 @@ class SystemCheckTest(unittest.TestCase):
         # A real name is still checked: get_context takes none.
         _, _, log, _ = self.run_agent([reply(None, call({"city": "ulm"}, "get_context")), reply("No.")])
         self.assertFalse(self.events(log, "tool_result")[0]["ok"])
+
+    def test_a_rejected_reply_is_replayed_too(self):
+        """The endpoint rejected the model's reply at step 1: direct and CACHE_ONLY must replay that, not ask again."""
+        rejected = BadRequestError("tool call validation failed", response=mock.Mock(status_code=400), body=None)
+        with tempfile.TemporaryDirectory() as repo:
+            _, _, first, _ = self.run_agent([rejected, reply(None, day("2026-10-29")), reply("Standup.")], repo=repo)
+            code, out, again, asked = self.run_agent([], repo=repo, CACHE_ONLY="1")
+        self.assertEqual((code, out, asked.call_count), (0, "Standup.\n", 0))
+        self.assertEqual([l["event"] for l in again], [l["event"] for l in first])  # the rejection is logged again
+
+    def test_a_cached_write_still_asks_in_preview_and_a_denial_is_a_new_request(self):
+        with tempfile.TemporaryDirectory() as repo:
+            self.run_agent([reply(None, book()), reply("Blocked.")], repo=repo, CONDITION="direct")
+            Path(repo, "var", "calendar.jsonl").unlink()
+            code, out, log, asked = self.run_agent([reply("Not booked.")], repo=repo, CONDITION="preview", stdin="n\n")
+        self.assertEqual(self.approvals(log), ["approval_request", "approval_denied"])  # the cache skips no question
+        self.assertEqual((code, out, asked.call_count, self.calendar), (0, "Not booked.\n", 1, []))
+
+    def test_model_steps_log_their_usage_and_cached_steps_none(self):
+        import agent.web as web
+        used = lambda n, *calls: NS(choices=[NS(message=NS(content=None if calls else "Standup.", tool_calls=list(calls)))],
+                                    usage=NS(model_dump=lambda: {"total_tokens": n}))
+        with tempfile.TemporaryDirectory() as repo:
+            _, _, first, _ = self.run_agent([used(300, day("2026-10-29")), used(50)], repo=repo)
+            _, _, again, _ = self.run_agent([], repo=repo)
+            usage = lambda log: [l["usage"] for l in log if l["event"] in ("tool_call", "final")]
+            self.assertEqual(usage(first), [{"total_tokens": 300}, {"total_tokens": 50}])
+            self.assertEqual(usage(again), [None, None])
+            self.assertEqual(web.tokens_last_minute(Path(repo, "logs")), 350)  # replays do not count against the limit
+
+    def test_another_today_is_another_request(self):
+        with tempfile.TemporaryDirectory() as repo:
+            self.run_agent([reply("Hi.")], question="Hi", repo=repo, TODAY="2026-10-28")
+            _, _, _, asked = self.run_agent([reply("Hi.")], question="Hi", repo=repo, TODAY="2026-10-29")
+        self.assertEqual(asked.call_count, 1)

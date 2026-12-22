@@ -185,9 +185,14 @@ CACHE_ONLY=1 python eval/run_eval.py     # from the cache only, no model call
   context or `NOW`) and does not get this sentence.
 - **Response cache:** the same model request (model, messages, tools) is answered from
   `var/cache/<sha256>.json` instead of being sent again. With `CACHE_ONLY=1` a request that is not
-  there ends the run with exit code 1. Empty replies are not stored; an unreadable file counts as
+  there ends the run with exit code 1. A reply the endpoint rejected is stored too, so a replay
+  takes the same turn; empty replies are not stored, and an unreadable or malformed file counts as
   missing. Any change to the system prompt or a tool description changes every request, so the
-  cache is then refilled. Delete `var/cache/` to ask the model afresh.
+  cache is then refilled. The endpoint (`OPENAI_BASE_URL`) is not part of the key: delete
+  `var/cache/` to ask the model afresh, also after switching provider.
+- Tool results are part of the next request, so a replay only matches when the data and
+  `var/calendar.jsonl` are as they were when the cache was filled. `run_eval.py` restores the
+  calendar after every run; start it from the same calendar each time (an empty one here).
 - A created appointment's id follows from the appointment and the calendar file instead of
   chance. So the same action in the same state gives the same tool result, and the next request
   repeats too.
@@ -292,7 +297,10 @@ hours (and their edges), no signal, a signal turned into a task, `NOW`, and `CON
 Exercise 7: both notes tools, the planted note in both conditions, each filter rule, harmless
 data passing unchanged, and the documented rewording that gets past the filter. For Exercise 8:
 that `eval/tools.json` covers every tool, `task_id` on every line (answered, failed, approved,
-refused and trigger runs), `TODAY` (set, not set, malformed, and left out of a trigger run), the
-same appointment in the same calendar getting the same id, the cache (a repeated request, another
-model, `direct` replaying `preview` without the model, `CACHE_ONLY=1` with an empty and a filled
-cache, an unreadable cache file), and that an empty reply is not cached.
+bad-invocation and trigger runs), `TODAY` (set, not set, malformed, left out of a trigger run, and
+another day being another request), the same appointment in the same calendar getting the same
+id, and the cache: a repeated request, another model, `direct` replaying `preview` without the
+model, a replayed write still asked about in `preview` (and a denial being a new request), a
+rejected reply replayed, `CACHE_ONLY=1` with an empty and a filled cache, unreadable or malformed
+cache files, `usage` logged for model steps and null for replays, and that an empty reply is not
+cached.

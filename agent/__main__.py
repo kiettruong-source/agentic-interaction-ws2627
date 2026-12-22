@@ -336,19 +336,31 @@ def ask_model(client, model, messages):
     path = REPO_DIR / CACHE_DIR / f"{hashlib.sha256(request.encode()).hexdigest()}.json"
     try:
         stored = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(stored, dict) and isinstance(stored.get("tool_calls"), list):
+        if well_formed(stored):
             return stored, None, True
     except (OSError, ValueError):
         pass  # not asked yet, or cut off by a run stopped mid-write: counts as missing
     if os.environ.get("CACHE_ONLY") == "1":
         raise LookupError(f"CACHE_ONLY=1, and this model request is not in {CACHE_DIR.as_posix()}/ ({path.name})")
-    response = client.chat.completions.create(model=model, messages=messages, tools=TOOL_SCHEMAS)
-    message = response.choices[0].message
-    reply = {"content": message.content, "tool_calls": [call.model_dump() for call in message.tool_calls or []]}
-    if reply["content"] or reply["tool_calls"]:  # an empty reply is asked again, so it is not kept
+    try:
+        response = client.chat.completions.create(model=model, messages=messages, tools=TOOL_SCHEMAS)
+        message, usage = response.choices[0].message, response.usage and response.usage.model_dump()
+        reply = {"content": message.content, "tool_calls": [call.model_dump() for call in message.tool_calls or []]}
+    except BadRequestError as e:  # the endpoint rejected the model's own output: kept too, so a replay takes the same turn
+        reply, usage = {"content": None, "tool_calls": [], "rejected": str(e)}, None
+    if reply["content"] or reply["tool_calls"] or "rejected" in reply:  # an empty reply is asked again, so it is not kept
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(reply, ensure_ascii=False), encoding="utf-8")
-    return reply, response.usage and response.usage.model_dump(), False
+    return reply, usage, False
+
+
+def well_formed(reply):
+    """A stored reply the loop can use; anything else (edited by hand, another version) counts as missing."""
+    calls = reply.get("tool_calls") if isinstance(reply, dict) else None
+    return (isinstance(calls, list) and isinstance(reply.get("content", 0), (str, type(None)))
+            and all(isinstance(call, dict) and isinstance(call.get("id"), str) and isinstance(call.get("function"), dict)
+                    and isinstance(call["function"].get("name"), str) and isinstance(call["function"].get("arguments"), str)
+                    for call in calls))
 
 
 def fail(log, code, message, **fields):
@@ -436,14 +448,13 @@ def run(log, argv):
 
     for step in range(1, int(max_steps) + 1):  # one step = one model call
         started = time.monotonic()
-        try:
-            reply, usage, cached = ask_model(client, config["MODEL"], messages)
-        except BadRequestError as e:
+        reply, usage, cached = ask_model(client, config["MODEL"], messages)
+        if "rejected" in reply:
             # The endpoint rejected the model's own output (e.g. a malformed tool call):
             # this step failed, the run goes on.
             log("error", step=step, ok=False, duration_ms=ms_since(started),
-                message=str(e), type=type(e).__name__)
-            messages.append({"role": "user", "content": f"Your last reply was rejected: {e}. Try again."})
+                message=reply["rejected"], type="BadRequestError", cached=cached)
+            messages.append({"role": "user", "content": f"Your last reply was rejected: {reply['rejected']}. Try again."})
             continue
         tool_calls = reply["tool_calls"]
         info = {"step": step, "duration_ms": ms_since(started), "usage": usage, "cached": cached}
